@@ -12,6 +12,7 @@ from .base import AssessmentPlugin, PluginContext
 ATTACKER_CAPABILITY_BY_FINDING = {
     "sql_injection": "sql_query_manipulation",
     "cross_site_scripting": "arbitrary_javascript_execution",
+    "html_injection": "content_injection",
     "secret_exposure": "secret_acquisition",
     "source_map_exposure": "sensitive_information_disclosure",
     "sensitive_file_exposure": "file_disclosure",

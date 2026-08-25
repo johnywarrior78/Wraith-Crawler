@@ -4,7 +4,7 @@
 
 - A01: IDOR/BOLA candidates, anonymous surfaces, management/API/auth discovery.
 - A02: TLS, transport, session-cookie controls, and secret exposure.
-- A03: SQLMap, Dalfox, parameter classification, redirect and traversal workflows.
+- A03: built-in stable SQL-error/boolean and inert HTML-injection validation, SQLMap, Dalfox, parameter classification, redirect, and traversal workflows.
 - A04: externally evidenced design weaknesses; otherwise manual review.
 - A05: headers, CORS, bounded directory-listing checks, errors, methods, docs, and management interfaces.
 - A06: Retire.js, passive CMS and technology/version/EOL detection, Nuclei.

@@ -136,6 +136,13 @@ FINDING_TECHNIQUE_RULES: dict[str, tuple[FindingTechniqueRule, ...]] = {
             "MITRE explicitly includes XSS as a way adversaries can insert scripts into a website.",
         ),
     ),
+    "html_injection": (
+        FindingTechniqueRule(
+            "T1189",
+            "candidate_for",
+            "Confirmed markup injection may be a precondition for browser compromise, but script execution was not asserted.",
+        ),
+    ),
     "xss_reflection_candidate": (
         FindingTechniqueRule(
             "T1189",

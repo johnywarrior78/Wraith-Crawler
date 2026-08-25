@@ -11,7 +11,7 @@ It is designed for repeatable assessment workflows where scope, evidence, scanne
 
 - Strict HTTP(S) scope enforcement and bounded concurrency, rate, depth, and timeout controls.
 - Phase-driven workflow: Reconnaissance → Scanning → Enumeration → Safe Validation → Analysis → Attack Path → Post-Exploitation Reasoning.
-- Built-in checks for HTTP behavior, TLS, headers, session cookies, CORS, forms, JavaScript, APIs, management/debug/health surfaces, directory listings, CMS/technology fingerprints, exposed files, and manual-review candidates.
+- Built-in checks for HTTP behavior, TLS, headers, session cookies, CORS, forms, JavaScript, APIs, management/debug/health surfaces, directory listings, CMS/technology fingerprints, exposed files, and manual-review candidates, plus bounded SQL-error/boolean and inert HTML-injection confirmation.
 - Integrated ProjectDiscovery HTTPX, Katana, Nuclei, Dalfox, SQLMap, Nikto, and Retire.js adapters.
 - Evidence-backed finding lifecycle, scan-specific OWASP coverage, MITRE ATT&CK mappings, attacker narratives, attack paths, priorities, and scan history.
 - PostgreSQL persistence with Alembic migrations and stable read-only reporting views.
@@ -59,6 +59,8 @@ Run a standard assessment against an explicitly authorized target:
 ```bash
 sudo wraith-crawler --url https://authorized.example --profile standard
 ```
+
+The standard and deep profiles actively validate discovered query candidates. Confirmed SQL injection checks use only database-error or stable true/false response oracles; they do not enumerate or dump data. HTML injection is confirmed with a non-executable custom element, while Dalfox remains responsible for asserting executable XSS.
 
 Additional examples:
 

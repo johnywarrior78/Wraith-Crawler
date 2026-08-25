@@ -9,7 +9,7 @@ Migration `0004` adds deterministic technique IDs to historical findings and pat
 The deterministic mappings include:
 
 - T1190 for exploitable or candidate public-facing application weaknesses, including SQL injection, SSRF, and authorization bypass;
-- T1189 for confirmed or candidate XSS/browser compromise paths;
+- T1189 for confirmed XSS and candidate HTML-injection/browser-compromise paths;
 - T1552.001 and T1552.004 for credentials in files and private keys;
 - T1528 for exposed application/API access tokens;
 - T1539 and T1550.004 for session-cookie theft and reuse opportunities;

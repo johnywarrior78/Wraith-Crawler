@@ -10,7 +10,7 @@ import time
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from html.parser import HTMLParser
-from urllib.parse import parse_qsl, urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -65,6 +65,14 @@ def _safe_response_headers(headers: dict[str, str]) -> dict[str, str]:
         key: "[REDACTED]" if key.lower() in sensitive else value
         for key, value in headers.items()
     }
+
+
+def _url_with_query_value(url: str, parameter: str, value: str) -> str:
+    """Return a URL with one query value replaced without dropping other parameters."""
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query[parameter] = value
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
 
 
 def _parse_set_cookie_header(raw: str) -> list[tuple[str, dict[str, str | None]]]:
@@ -158,6 +166,21 @@ class _DiscoveryParser(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._script is not None:
             self._script.append(data)
+
+
+class _InertProbeParser(HTMLParser):
+    """Detect only Wraith's non-executable custom element in parsed HTML."""
+
+    def __init__(self, marker: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.marker = marker
+        self.detected = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "wraith-probe":
+            return
+        values = {key.lower(): value for key, value in attrs}
+        self.detected = values.get("data-wraith") == self.marker
 
 
 class SeedHTTPPlugin(AssessmentPlugin):
@@ -2194,37 +2217,261 @@ class AnonymousAPIAccessPlugin(AssessmentPlugin):
         return set()
 
 
+class SQLInjectionValidationPlugin(AssessmentPlugin):
+    """Confirm narrow SQLi oracles without enumeration, extraction, or delay payloads."""
+
+    name = "sql_injection_validation"
+    description = "Bounded database-error and stable boolean-differential SQLi validation"
+    requires = frozenset({"parameter_candidates"})
+    produces = frozenset({"builtin_sqli_validation"})
+    profiles = frozenset({ScanProfile.STANDARD, ScanProfile.DEEP})
+    owasp = ("A03:2021",)
+    phase = PentestPhase.EXPLOITATION_VALIDATION
+    security_question = "Can a query parameter be confirmed as SQL injectable using non-extracting response oracles?"
+
+    DB_ERROR_PATTERNS = {
+        "mysql": re.compile(
+            r"(?i)(?:you have an error in your sql syntax|warning:\s*mysql_|mysqli?_(?:query|fetch))"
+        ),
+        "postgresql": re.compile(
+            r"(?i)(?:postgresql.{0,80}(?:error|query failed)|pg_(?:query|exec)\(|unterminated quoted string)"
+        ),
+        "mssql": re.compile(
+            r"(?i)(?:unclosed quotation mark after the character string|"
+            r"microsoft (?:ole db provider|sql server)|sqlserverexception)"
+        ),
+        "oracle": re.compile(r"(?i)\bORA-[0-9]{5}\b"),
+        "sqlite": re.compile(
+            r"(?i)(?:sqlite(?:3)?\.(?:operationalerror|databaseerror)|"
+            r"sqlite error|sql logic error)"
+        ),
+    }
+    DYNAMIC_TEXT = (
+        re.compile(
+            r"\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b",
+            re.I,
+        ),
+        re.compile(r"\b20[0-9]{2}-[01][0-9]-[0-3][0-9][T ][0-9:.+-]+Z?\b"),
+    )
+
+    async def run(self, context: PluginContext) -> PluginResult:
+        candidates = list(dict.fromkeys(context.queues.sqli))[
+            : min(context.config.rate.max_candidates, 4)
+        ]
+        if not candidates:
+            return PluginResult(
+                plugin=self.name,
+                state=PluginState.NOT_APPLICABLE,
+                message="No query-string SQL injection candidates were discovered",
+            )
+        findings: list[FindingCandidate] = []
+        requests_attempted = 0
+        requests_completed = 0
+        failed_requests = 0
+        async with httpx.AsyncClient(
+            timeout=min(context.config.rate.request_timeout_seconds, 8),
+            follow_redirects=False,
+            headers={"User-Agent": "Wraith-Crawler/0.1"},
+        ) as client:
+            for endpoint, parameter in candidates:
+                original = dict(parse_qsl(urlsplit(endpoint).query, keep_blank_values=True)).get(
+                    parameter, "1"
+                )
+
+                async def request(
+                    value: str, target: str = endpoint, name: str = parameter
+                ) -> httpx.Response | None:
+                    nonlocal requests_attempted, requests_completed, failed_requests
+                    requests_attempted += 1
+                    try:
+                        response = await client.get(_url_with_query_value(target, name, value))
+                    except httpx.HTTPError:
+                        failed_requests += 1
+                        return None
+                    requests_completed += 1
+                    return response
+
+                baseline_a = await request(original)
+                baseline_b = await request(original)
+                if baseline_a is None or baseline_b is None:
+                    continue
+                baseline_similarity = self._similarity(baseline_a.text, baseline_b.text)
+                stable = (
+                    baseline_a.status_code == baseline_b.status_code
+                    and baseline_similarity >= 0.985
+                )
+                if not stable:
+                    continue
+
+                quote_response = await request(f"{original}'")
+                error_family = (
+                    self._new_database_error(quote_response.text, baseline_a.text, baseline_b.text)
+                    if quote_response is not None
+                    else None
+                )
+                evidence_kind = "database_error_differential"
+                summary = None
+                response_evidence: dict[str, object] = {}
+                if error_family and quote_response is not None:
+                    summary = (
+                        f"A quote probe introduced a {error_family} error signature "
+                        "that was absent from two stable baselines"
+                    )
+                    response_evidence = {
+                        "baseline_status": baseline_a.status_code,
+                        "probe_status": quote_response.status_code,
+                        "baseline_similarity": round(baseline_similarity, 4),
+                        "database_error_family": error_family,
+                    }
+                elif re.fullmatch(r"-?[0-9]+", original.strip()):
+                    true_response = await request(f"{original} AND 9137=9137")
+                    false_response = await request(f"{original} AND 9137=9138")
+                    if true_response is None or false_response is None:
+                        continue
+                    true_similarity = self._similarity(baseline_a.text, true_response.text)
+                    false_similarity = self._similarity(baseline_a.text, false_response.text)
+                    true_matches = (
+                        true_response.status_code == baseline_a.status_code
+                        and true_similarity >= max(0.97, baseline_similarity - 0.01)
+                    )
+                    false_differs = (
+                        false_response.status_code != baseline_a.status_code
+                        or false_similarity <= 0.85
+                    )
+                    if true_matches and false_differs and false_similarity + 0.1 <= true_similarity:
+                        evidence_kind = "boolean_differential"
+                        summary = (
+                            "A true predicate reproduced the stable baseline while the "
+                            "paired false predicate produced a deterministic difference"
+                        )
+                        response_evidence = {
+                            "baseline_status": baseline_a.status_code,
+                            "true_status": true_response.status_code,
+                            "false_status": false_response.status_code,
+                            "baseline_similarity": round(baseline_similarity, 4),
+                            "true_similarity": round(true_similarity, 4),
+                            "false_similarity": round(false_similarity, 4),
+                        }
+                if not summary:
+                    continue
+                findings.append(
+                    FindingCandidate(
+                        finding_type="sql_injection",
+                        family="injection",
+                        title="SQL injection validated by bounded differential probes",
+                        description=(
+                            "Non-extracting probes produced a stable SQL injection oracle. "
+                            "No database contents, timing payloads, stacked statements, or "
+                            "write operations were requested."
+                        ),
+                        asset=_origin(endpoint),
+                        affected_endpoints=[endpoint],
+                        method="GET",
+                        parameters=[parameter],
+                        severity=Severity.CRITICAL,
+                        confidence=Confidence.CONFIRMED,
+                        validation_status=ValidationStatus.CONFIRMED,
+                        evidence=[
+                            EvidenceRecord(
+                                kind=evidence_kind,
+                                summary=summary,
+                                location=endpoint,
+                                method="GET",
+                                parameter=parameter,
+                                matched_indicator=(
+                                    error_family
+                                    if error_family
+                                    else "stable true/false response oracle"
+                                ),
+                                request={
+                                    "parameter": parameter,
+                                    "probe_class": (
+                                        "single-quote error differential"
+                                        if error_family
+                                        else "paired numeric boolean differential"
+                                    ),
+                                    "payloads_redacted": True,
+                                },
+                                response=response_evidence,
+                            )
+                        ],
+                        source_plugins=[self.name],
+                        cwe=["CWE-89"],
+                        owasp=["A03:2021"],
+                        remediation=(
+                            "Use parameterized queries and least-privileged database "
+                            "credentials; validate server-side input."
+                        ),
+                        metadata={
+                            "validation_boundary": (
+                                "Detection only; no enumeration or data extraction performed"
+                            )
+                        },
+                    )
+                )
+        return self.success(
+            self.name,
+            capabilities_produced=set(self.produces),
+            findings=findings,
+            tests_attempted=requests_attempted,
+            tests_completed=requests_completed,
+            metrics={
+                "candidates": len(candidates),
+                "requests": requests_attempted,
+                "failed_requests": failed_requests,
+                "confirmed": len(findings),
+            },
+        )
+
+    @classmethod
+    def _new_database_error(cls, probe: str, *baselines: str) -> str | None:
+        for family, pattern in cls.DB_ERROR_PATTERNS.items():
+            if pattern.search(probe) and not any(pattern.search(item) for item in baselines):
+                return family
+        return None
+
+    @classmethod
+    def _similarity(cls, left: str, right: str) -> float:
+        normalized: list[str] = []
+        for body in (left[:200_000], right[:200_000]):
+            value = body
+            for pattern in cls.DYNAMIC_TEXT:
+                value = pattern.sub("<dynamic>", value)
+            normalized.append(re.sub(r"\s+", " ", value).strip())
+        return SequenceMatcher(None, normalized[0], normalized[1]).ratio()
+
+
 class ReflectionAnalysisPlugin(AssessmentPlugin):
     name = "reflection_analysis"
-    description = "Deterministic reflected-input analysis for XSS candidates"
+    description = "Deterministic reflection and inert HTML-injection validation"
     requires = frozenset({"parameter_candidates"})
     produces = frozenset({"reflection_assessment"})
     profiles = frozenset({ScanProfile.STANDARD, ScanProfile.DEEP})
     owasp = ("A03:2021",)
     phase = PentestPhase.EXPLOITATION_VALIDATION
-    security_question = "Which XSS-relevant parameters reflect a benign marker and warrant contextual validation?"
+    security_question = (
+        "Which XSS-relevant parameters reflect input, and can inert markup injection be confirmed?"
+    )
 
     async def run(self, context: PluginContext) -> PluginResult:
         candidates = list(dict.fromkeys(context.queues.xss))[
-            : min(context.config.rate.max_candidates, 30)
+            : min(context.config.rate.max_candidates, 8)
         ]
         findings: list[FindingCandidate] = []
+        attempted = 0
         completed = 0
+        markup_confirmed = 0
         async with httpx.AsyncClient(
-            timeout=context.config.rate.request_timeout_seconds,
+            timeout=min(context.config.rate.request_timeout_seconds, 10),
             follow_redirects=False,
             headers={"User-Agent": "Wraith-Crawler/0.1"},
         ) as client:
             for endpoint, parameter in candidates:
-                parts = urlsplit(endpoint)
-                query = dict(parse_qsl(parts.query, keep_blank_values=True))
-                if parameter not in query:
-                    continue
-                marker = f"wraith{hashlib.sha256(f'{endpoint}:{parameter}'.encode()).hexdigest()[:12]}"
-                query[parameter] = marker
-                from urllib.parse import urlencode, urlunsplit
-
-                probe = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+                marker = (
+                    f"wraith{hashlib.sha256(f'{endpoint}:{parameter}'.encode()).hexdigest()[:12]}"
+                )
+                probe = _url_with_query_value(endpoint, parameter, marker)
+                attempted += 1
                 try:
                     response = await client.get(probe)
                 except httpx.HTTPError:
@@ -2232,6 +2479,77 @@ class ReflectionAnalysisPlugin(AssessmentPlugin):
                 completed += 1
                 if marker not in response.text:
                     continue
+                content_type = response.headers.get("content-type", "").lower()
+                if "html" in content_type:
+                    inert_marker = marker.removeprefix("wraith")
+                    inert_payload = f'"><wraith-probe data-wraith="{inert_marker}"></wraith-probe>'
+                    inert_probe = _url_with_query_value(endpoint, parameter, inert_payload)
+                    attempted += 1
+                    try:
+                        inert_response = await client.get(inert_probe)
+                    except httpx.HTTPError:
+                        inert_response = None
+                    if inert_response is not None:
+                        completed += 1
+                        parser = _InertProbeParser(inert_marker)
+                        parser.feed(inert_response.text)
+                        if parser.detected:
+                            markup_confirmed += 1
+                            findings.append(
+                                FindingCandidate(
+                                    finding_type="html_injection",
+                                    family="injection",
+                                    title="HTML injection validated with inert markup",
+                                    description=(
+                                        "A non-executable custom element supplied through a query "
+                                        "parameter was parsed as HTML in the response. JavaScript "
+                                        "execution was not attempted or claimed."
+                                    ),
+                                    asset=_origin(endpoint),
+                                    affected_endpoints=[endpoint],
+                                    method="GET",
+                                    parameters=[parameter],
+                                    severity=Severity.MEDIUM,
+                                    confidence=Confidence.CONFIRMED,
+                                    validation_status=ValidationStatus.CONFIRMED,
+                                    evidence=[
+                                        EvidenceRecord(
+                                            kind="inert_html_probe",
+                                            summary=(
+                                                f"Response parser found the injected inert element "
+                                                f"for parameter {parameter}"
+                                            ),
+                                            location=endpoint,
+                                            method="GET",
+                                            parameter=parameter,
+                                            status_code=inert_response.status_code,
+                                            matched_indicator="wraith-probe element with exact marker",
+                                            request={
+                                                "parameter": parameter,
+                                                "probe_type": "non-executable custom element",
+                                                "marker_fingerprint": inert_marker,
+                                            },
+                                            response={
+                                                "status": inert_response.status_code,
+                                                "parsed_element_present": True,
+                                            },
+                                        )
+                                    ],
+                                    source_plugins=[self.name],
+                                    cwe=["CWE-79"],
+                                    owasp=["A03:2021"],
+                                    remediation=(
+                                        "Apply context-aware output encoding and sanitization; "
+                                        "enforce a restrictive Content Security Policy."
+                                    ),
+                                    metadata={
+                                        "validation_boundary": (
+                                            "Confirmed HTML markup injection; JavaScript execution not tested"
+                                        )
+                                    },
+                                )
+                            )
+                            continue
                 findings.append(
                     FindingCandidate(
                         finding_type="xss_reflection_candidate",
@@ -2254,7 +2572,10 @@ class ReflectionAnalysisPlugin(AssessmentPlugin):
                                 parameter=parameter,
                                 status_code=response.status_code,
                                 matched_indicator="exact alphanumeric marker",
-                                request={"parameter": parameter, "marker_fingerprint": marker[-12:]},
+                                request={
+                                    "parameter": parameter,
+                                    "marker_fingerprint": marker[-12:],
+                                },
                                 response={"status": response.status_code, "reflected": True},
                             )
                         ],
@@ -2276,9 +2597,15 @@ class ReflectionAnalysisPlugin(AssessmentPlugin):
             self.name,
             capabilities_produced=set(self.produces),
             findings=findings,
-            tests_attempted=len(candidates),
+            tests_attempted=attempted,
             tests_completed=completed,
-            metrics={"candidates": len(candidates), "reflections": len(findings)},
+            metrics={
+                "candidates": len(candidates),
+                "requests_attempted": attempted,
+                "requests_completed": completed,
+                "reflections": len(findings),
+                "html_injection_confirmed": markup_confirmed,
+            },
         )
 
 
@@ -2530,9 +2857,16 @@ class SecretsPlugin(AssessmentPlugin):
             r"(?i)DefaultEndpointsProtocol=https?;AccountName=[^;\s]+;AccountKey=[^;\s]+"
         ),
         "jwt": re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
-        "private_key": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
-        "connection_string": re.compile(r"(?i)(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^\s'\"]+"),
+        "private_key": re.compile(
+            r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
+            r"[\s\S]{64,16384}?"
+            r"-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
+        ),
+        "connection_string": re.compile(
+            r"(?i)(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?)://[^\s'\"]+"
+        ),
     }
+    CONFIRMED_EXPOSURE_TYPES = frozenset({"private_key", "azure_storage_connection"})
 
     async def run(self, context: PluginContext) -> PluginResult:
         findings: list[FindingCandidate] = []
@@ -2552,20 +2886,37 @@ class SecretsPlugin(AssessmentPlugin):
                     if key in seen:
                         continue
                     seen.add(key)
+                    confirmed_exposure = secret_type in self.CONFIRMED_EXPOSURE_TYPES or (
+                        secret_type == "connection_string"  # noqa: S105 - pattern category
+                        and bool(re.search(r"://[^:/\s]+:[^@\s]+@", value))
+                    )
                     findings.append(
                         FindingCandidate(
                             finding_type="secret_exposure",
                             family="secrets",
-                            title=f"Potential {secret_type.replace('_', ' ')} exposed in client content",
+                            title=(
+                                f"Exposed {secret_type.replace('_', ' ')} in public client content"
+                                if confirmed_exposure
+                                else f"Potential {secret_type.replace('_', ' ')} exposed in client content"
+                            ),
                             description=(
-                                "A format-aware credential pattern was present in a publicly reachable "
+                                "Complete credential-bearing material was present in a publicly reachable "
+                                "client artifact. Its exposure is confirmed, but the value was not used."
+                                if confirmed_exposure
+                                else "A format-aware credential pattern was present in a publicly reachable "
                                 "HTML, JavaScript, JSON, or source-map artifact. The value was not used."
                             ),
                             asset=_origin(context.target.url),
                             affected_endpoints=[public_source],
                             severity=Severity.HIGH,
-                            confidence=Confidence.HIGH,
-                            validation_status=ValidationStatus.SUSPECTED,
+                            confidence=(
+                                Confidence.CONFIRMED if confirmed_exposure else Confidence.HIGH
+                            ),
+                            validation_status=(
+                                ValidationStatus.CONFIRMED
+                                if confirmed_exposure
+                                else ValidationStatus.SUSPECTED
+                            ),
                             evidence=[
                                 EvidenceRecord(
                                     kind="redacted_secret_match",
@@ -2583,12 +2934,21 @@ class SecretsPlugin(AssessmentPlugin):
                             cwe=["CWE-798", "CWE-200"],
                             owasp=["A02:2021", "A08:2021"],
                             remediation="Revoke the value, remove it from public artifacts and history, and move secrets to a server-side secret manager.",
-                            manual_review=True,
+                            manual_review=not confirmed_exposure,
                             metadata={
                                 "secret_type": secret_type,
                                 "secret_fingerprint": digest,
                                 "sensitive_context": True,
-                                "review_reason": "Validity is intentionally not tested against an external service",
+                                "validation_boundary": (
+                                    "Public exposure confirmed; service validity intentionally not tested"
+                                    if confirmed_exposure
+                                    else "Format match only; service validity intentionally not tested"
+                                ),
+                                "review_reason": (
+                                    None
+                                    if confirmed_exposure
+                                    else "Validity is intentionally not tested against an external service"
+                                ),
                                 "suggested_steps": [
                                     "Revoke or rotate the value before any validation",
                                     "Identify the in-scope service and least privileges associated with it",
@@ -3903,6 +4263,7 @@ BUILTIN_PLUGINS = (
     AuthenticationDiscoveryPlugin,
     GraphQLDiscoveryPlugin,
     AnonymousAPIAccessPlugin,
+    SQLInjectionValidationPlugin,
     ReflectionAnalysisPlugin,
     RedirectTraversalAnalysisPlugin,
 )

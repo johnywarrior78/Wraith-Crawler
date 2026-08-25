@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ..domain import (
     AssetRecord,
@@ -45,6 +47,13 @@ def _severity(value: str | None) -> Severity:
         return Severity(aliases.get(normalized, normalized))
     except ValueError:
         return Severity.INFORMATIONAL
+
+
+def _url_with_query_value(url: str, parameter: str, value: str) -> str:
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query[parameter] = value
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
 
 
 class ProjectDiscoveryHTTPXPlugin(ExternalToolPlugin):
@@ -625,7 +634,9 @@ class DalfoxPlugin(ExternalToolPlugin):
     profiles = frozenset({ScanProfile.STANDARD, ScanProfile.DEEP})
     owasp = ("A03:2021",)
     phase = PentestPhase.EXPLOITATION_VALIDATION
-    security_question = "Can a targeted reflection candidate be safely validated as cross-site scripting?"
+    security_question = (
+        "Can a targeted reflection candidate be safely validated as cross-site scripting?"
+    )
 
     async def run(self, context: PluginContext) -> PluginResult:
         if not context.queues.xss:
@@ -639,14 +650,60 @@ class DalfoxPlugin(ExternalToolPlugin):
             return self.blocked(self.name, FailureReason.TOOL_MISSING, "Dalfox was not found")
         findings: list[FindingCandidate] = []
         errors = 0
-        for url, parameter in context.queues.xss[: min(context.config.rate.max_candidates, 25)]:
-            command = [tool, "url", url, "--silence", "--format", "json", "--param", parameter, "--skip-bav"]
-            code, stdout, _stderr, timed_out = await self.execute(command, timeout=min(context.config.rate.tool_timeout_seconds, 120))
+        timed_out_count = 0
+        completed = 0
+        candidates = list(dict.fromkeys(context.queues.xss))[
+            : min(context.config.rate.max_candidates, 15)
+        ]
+        if not candidates:
+            return PluginResult(
+                plugin=self.name,
+                state=PluginState.NOT_APPLICABLE,
+                message="XSS candidate testing is disabled by the candidate limit",
+            )
+        major_version = await self._major_version(tool)
+        attempted = 0
+        budget_exhausted = False
+        deadline = time.monotonic() + max(
+            1.0, min(context.config.rate.tool_timeout_seconds - 10.0, 285.0)
+        )
+        for url, parameter in candidates:
+            remaining = deadline - time.monotonic()
+            if remaining < 5:
+                budget_exhausted = True
+                break
+            target = _url_with_query_value(url, parameter, "wraith")
+            command = [
+                tool,
+                "url",
+                target,
+                "--silence",
+                "--format",
+                "json",
+                "--param",
+                f"{parameter}:query" if major_version >= 3 else parameter,
+                "--timeout",
+                "10",
+            ]
+            if major_version >= 3:
+                command.extend(["--scan-timeout", "40", "--max-payloads-per-param", "200"])
+            else:
+                command.append("--skip-bav")
+            code, stdout, _stderr, timed_out = await self.execute(
+                command, timeout=min(45.0, remaining)
+            )
+            attempted += 1
             if timed_out or code != 0:
-                errors += 1
-            rows, _ = self.parse_jsonl(stdout)
+                if code not in {0, 1} or timed_out:
+                    errors += 1
+            if timed_out:
+                timed_out_count += 1
+            elif code in {0, 1}:
+                completed += 1
+            rows = self._result_rows(stdout)
             for row in rows:
-                if str(row.get("type", "")).lower() not in {"vuln", "verified", "xss"} and not row.get("poc"):
+                result_type = str(row.get("type", "")).lower()
+                if result_type not in {"v", "vuln", "verified", "xss"}:
                     continue
                 findings.append(
                     FindingCandidate(
@@ -676,9 +733,10 @@ class DalfoxPlugin(ExternalToolPlugin):
                         remediation="Use context-aware output encoding, input sanitization, and a restrictive CSP.",
                     )
                 )
+        incomplete = budget_exhausted and attempted < len(candidates)
         state = (
             PluginState.PARTIAL
-            if errors and findings
+            if incomplete or (errors and (completed or findings))
             else PluginState.FAILED
             if errors
             else PluginState.COMPLETED
@@ -686,12 +744,54 @@ class DalfoxPlugin(ExternalToolPlugin):
         return PluginResult(
             plugin=self.name,
             state=state,
-            failure_reason=FailureReason.TOOL_EXECUTION_FAILED if errors else None,
+            failure_reason=(
+                FailureReason.TIMEOUT
+                if incomplete or (errors and timed_out_count == errors)
+                else FailureReason.TOOL_EXECUTION_FAILED
+                if errors
+                else None
+            ),
             capabilities_produced=set(self.produces) if state is not PluginState.FAILED else set(),
             findings=findings,
-            metrics={"candidates": len(context.queues.xss), "errors": errors},
-            partial_output_trustworthy=bool(findings),
+            tests_attempted=attempted,
+            tests_completed=completed,
+            metrics={
+                "candidates_discovered": len(context.queues.xss),
+                "candidates_selected": len(candidates),
+                "candidates_tested": attempted,
+                "confirmed": len(findings),
+                "errors": errors,
+                "timeouts": timed_out_count,
+                "dalfox_major_version": major_version,
+                "budget_exhausted": budget_exhausted,
+            },
+            partial_output_trustworthy=bool(findings or completed),
         )
+
+    async def _major_version(self, tool: str) -> int:
+        code, stdout, stderr, timed_out = await self.execute([tool, "--version"], timeout=5)
+        if timed_out or code not in {0, 1}:
+            return 2
+        match = re.search(
+            r"(?i)(?:dalfox[^0-9]*)?v?([0-9]+)\.", (stdout + stderr).decode(errors="replace")
+        )
+        return int(match.group(1)) if match else 2
+
+    @classmethod
+    def _result_rows(cls, payload: bytes) -> list[dict[str, Any]]:
+        try:
+            parsed = json.loads(payload)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            rows, _ = cls.parse_jsonl(payload)
+            return rows
+        if isinstance(parsed, list):
+            return [item for item in parsed if isinstance(item, dict)]
+        if isinstance(parsed, dict):
+            results = parsed.get("results") or parsed.get("findings")
+            if isinstance(results, list):
+                return [item for item in results if isinstance(item, dict)]
+            return [parsed]
+        return []
 
 
 class SQLMapPlugin(ExternalToolPlugin):
@@ -716,33 +816,64 @@ class SQLMapPlugin(ExternalToolPlugin):
             return self.blocked(self.name, FailureReason.TOOL_MISSING, "SQLMap was not found")
         findings: list[FindingCandidate] = []
         errors = 0
-        for url, parameter in context.queues.sqli[: min(context.config.rate.max_candidates, 10)]:
-            command = [
-                tool,
-                "-u",
-                url,
-                "-p",
-                parameter,
-                "--batch",
-                "--level=1",
-                "--risk=1",
-                "--threads=1",
-                "--timeout=10",
-                "--retries=1",
-                "--smart",
-                "--disable-coloring",
-            ]
-            code, stdout, stderr, timed_out = await self.execute(command, timeout=min(context.config.rate.tool_timeout_seconds, 180))
-            text = (stdout + stderr).decode(errors="replace")
-            if timed_out or code not in {0, 1}:
-                errors += 1
-            if "parameter" in text.lower() and "is vulnerable" in text.lower():
+        timed_out_count = 0
+        completed = 0
+        candidates = list(dict.fromkeys(context.queues.sqli))[
+            : min(context.config.rate.max_candidates, 10)
+        ]
+        if not candidates:
+            return PluginResult(
+                plugin=self.name,
+                state=PluginState.NOT_APPLICABLE,
+                message="SQL injection candidate testing is disabled by the candidate limit",
+            )
+        attempted = 0
+        budget_exhausted = False
+        deadline = time.monotonic() + max(
+            1.0, min(context.config.rate.tool_timeout_seconds - 10.0, 285.0)
+        )
+        with tempfile.TemporaryDirectory(prefix="wraith-sqlmap-") as output_dir:
+            for url, parameter in candidates:
+                remaining = deadline - time.monotonic()
+                if remaining < 5:
+                    budget_exhausted = True
+                    break
+                target = _url_with_query_value(url, parameter, "1")
+                command = [
+                    tool,
+                    "-u",
+                    target,
+                    "-p",
+                    parameter,
+                    "--batch",
+                    "--level=1",
+                    "--risk=1",
+                    "--technique=BE",
+                    "--threads=1",
+                    "--timeout=8",
+                    "--retries=0",
+                    "--disable-coloring",
+                    f"--output-dir={output_dir}",
+                ]
+                code, stdout, stderr, timed_out = await self.execute(
+                    command, timeout=min(75.0, remaining)
+                )
+                attempted += 1
+                output_text = (stdout + stderr).decode(errors="replace")
+                if timed_out or code not in {0, 1}:
+                    errors += 1
+                if timed_out:
+                    timed_out_count += 1
+                elif code in {0, 1}:
+                    completed += 1
+                if not self._validated_parameter(output_text, parameter):
+                    continue
                 findings.append(
                     FindingCandidate(
                         finding_type="sql_injection",
                         family="injection",
                         title="SQL injection validated by SQLMap",
-                        description="Bounded SQLMap validation identified an injectable parameter without dumping data.",
+                        description="Bounded SQLMap boolean/error validation identified an injectable parameter without dumping data.",
                         asset=_origin(url),
                         affected_endpoints=[url],
                         parameters=[parameter],
@@ -752,10 +883,10 @@ class SQLMapPlugin(ExternalToolPlugin):
                         evidence=[
                             EvidenceRecord(
                                 kind="sqlmap_result",
-                                summary=f"SQLMap reported parameter {parameter} as vulnerable",
+                                summary=f"SQLMap reported parameter {parameter} as a confirmed injection point",
                                 location=url,
                                 parameter=parameter,
-                                matched_indicator="parameter is vulnerable",
+                                matched_indicator="confirmed SQLMap injection point",
                                 raw_output_reference="sqlmap-console",
                             )
                         ],
@@ -763,12 +894,16 @@ class SQLMapPlugin(ExternalToolPlugin):
                         cwe=["CWE-89"],
                         owasp=["A03:2021"],
                         remediation="Use parameterized queries and least-privileged database credentials; validate server-side input.",
-                        metadata={"sensitive_context": True},
+                        metadata={
+                            "sensitive_context": True,
+                            "validation_boundary": "Boolean/error detection only; no enumeration or extraction",
+                        },
                     )
                 )
+        incomplete = budget_exhausted and attempted < len(candidates)
         state = (
             PluginState.PARTIAL
-            if errors and findings
+            if incomplete or (errors and (completed or findings))
             else PluginState.FAILED
             if errors
             else PluginState.COMPLETED
@@ -776,11 +911,47 @@ class SQLMapPlugin(ExternalToolPlugin):
         return PluginResult(
             plugin=self.name,
             state=state,
-            failure_reason=FailureReason.TOOL_EXECUTION_FAILED if errors else None,
+            failure_reason=(
+                FailureReason.TIMEOUT
+                if incomplete or (errors and timed_out_count == errors)
+                else FailureReason.TOOL_EXECUTION_FAILED
+                if errors
+                else None
+            ),
             capabilities_produced=set(self.produces) if state is not PluginState.FAILED else set(),
             findings=findings,
-            metrics={"candidates": len(context.queues.sqli), "errors": errors},
-            partial_output_trustworthy=bool(findings),
+            tests_attempted=attempted,
+            tests_completed=completed,
+            metrics={
+                "candidates_discovered": len(context.queues.sqli),
+                "candidates_selected": len(candidates),
+                "candidates_tested": attempted,
+                "confirmed": len(findings),
+                "errors": errors,
+                "timeouts": timed_out_count,
+                "per_candidate_timeout_seconds": 75.0,
+                "budget_exhausted": budget_exhausted,
+            },
+            partial_output_trustworthy=bool(findings or completed),
+        )
+
+    @staticmethod
+    def _validated_parameter(output: str, parameter: str) -> bool:
+        escaped = re.escape(parameter)
+        direct = re.search(
+            rf"(?i)(?:GET|POST|URI|Cookie|Header)?\s*parameter\s+['\"]{escaped}['\"]\s+is\s+vulnerable\b",
+            output,
+        )
+        if direct:
+            return True
+        if not re.search(r"(?i)sqlmap identified the following injection point", output):
+            return False
+        return bool(
+            re.search(
+                rf"(?is)\bParameter:\s*{escaped}(?:\s*\([^\n]+\))?\s*\n"
+                r".{0,400}?\bType:\s*(?:boolean-based blind|error-based)\b",
+                output,
+            )
         )
 
 

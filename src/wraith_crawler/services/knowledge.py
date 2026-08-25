@@ -46,6 +46,12 @@ MAPPINGS: dict[str, KnowledgeMapping] = {
         ("CAPEC-63",),
         "Apply context-aware output encoding and sanitization, and enforce a restrictive Content Security Policy.",
     ),
+    "html_injection": KnowledgeMapping(
+        ("CWE-79",),
+        ("A03:2021",),
+        ("CAPEC-63",),
+        "Apply context-aware output encoding and sanitization, and enforce a restrictive Content Security Policy.",
+    ),
 }
 
 
@@ -61,6 +67,12 @@ ATTACKER_OUTCOMES: dict[str, tuple[str, str, str, tuple[str, ...]]] = {
         "Execution of attacker-controlled JavaScript in the affected browser origin.",
         "Unauthorized user actions, phishing, and loss of customer trust.",
         ("session_abuse", "account_access"),
+    ),
+    "html_injection": (
+        "content_injection",
+        "Injection of attacker-controlled markup into the affected browser response.",
+        "Page defacement, deceptive content, and a potential stepping stone toward browser-side compromise.",
+        ("cross_site_scripting_validation", "phishing"),
     ),
     "secret_exposure": (
         "secret_acquisition",
