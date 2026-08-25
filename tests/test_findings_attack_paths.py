@@ -37,6 +37,46 @@ def test_aggregation_does_not_merge_different_endpoints() -> None:
     assert len(FindingAggregator().aggregate([candidate("a", "https://example.com/a"), candidate("b", "https://example.com/b")])) == 2
 
 
+def test_confirmed_idor_validation_replaces_matching_manual_candidate() -> None:
+    endpoint = "https://example.com/api/orders?id=discovered"
+    manual = FindingCandidate(
+        finding_type="idor_bola",
+        family="access_control",
+        title="Potential IDOR",
+        description="Parameter candidate",
+        asset="https://example.com",
+        affected_endpoints=[endpoint],
+        parameters=["id"],
+        severity=Severity.MEDIUM,
+        confidence=Confidence.LOW,
+        validation_status=ValidationStatus.MANUAL_REVIEW,
+        evidence=[
+            EvidenceRecord(
+                kind="parameter_classification",
+                summary="IDOR candidate",
+                location=endpoint,
+            )
+        ],
+        source_plugins=["parameter_analysis"],
+        remediation="Enforce authorization.",
+        manual_review=True,
+    )
+    confirmed = manual.model_copy(deep=True)
+    confirmed.title = "Cross-identity object access validated"
+    confirmed.severity = Severity.HIGH
+    confirmed.confidence = Confidence.CONFIRMED
+    confirmed.validation_status = ValidationStatus.CONFIRMED
+    confirmed.source_plugins = ["idor_validation"]
+    confirmed.manual_review = False
+
+    aggregated = FindingAggregator().aggregate([manual, confirmed])
+
+    assert len(aggregated) == 1
+    assert aggregated[0].validation_status is ValidationStatus.CONFIRMED
+    assert aggregated[0].manual_review is False
+    assert aggregated[0].source_plugins == ["idor_validation", "parameter_analysis"]
+
+
 def test_priority_confirmed_kev_attack_path() -> None:
     item = candidate("headers")
     item.severity = Severity.HIGH

@@ -2,7 +2,7 @@
 
 Plugins declare a pentest phase and stage, the security question they answer, required/produced data capabilities, profiles, external-tool identity, OWASP/CWE mappings, automation level, and validation strength. States are `completed`, `partial`, `failed`, `timed_out`, `not_applicable`, and `blocked`; failures use the structured reason taxonomy in `enums.py`.
 
-Built-in capabilities include seed HTTP validation, TLS, HTML/endpoint/forms/JavaScript discovery, JavaScript retrieval and deterministic reference extraction, security headers, session-cookie analysis, CORS behavior, HTTP methods, technology and CMS fingerprints, bounded directory-listing checks, error/API/debug exposure, robots/sitemaps, curated sensitive files, source maps, known-format secrets, parameter risk queues, GraphQL introspection, WebSocket discovery, open-redirect validation, bounded SQL-injection and inert HTML-injection confirmation, and safe traversal/IDOR/BOLA/SSRF manual-review candidates.
+Built-in capabilities include seed HTTP validation, TLS, HTML/endpoint/forms/JavaScript discovery, JavaScript retrieval and deterministic reference extraction, security headers, session-cookie analysis, CORS behavior, HTTP methods, technology and CMS fingerprints, bounded directory-listing checks, error/API/debug exposure, robots/sitemaps, curated sensitive files, source maps, known-format secrets, parameter risk queues, GraphQL introspection, WebSocket discovery, open-redirect validation, bounded SQL-injection and inert HTML-injection confirmation, optional evidence-gated SSRF and IDOR/BOLA confirmation, and safe manual-review candidates when confirmation prerequisites are unavailable.
 
 Focused detection plugins:
 
@@ -15,6 +15,8 @@ Focused detection plugins:
 | `sql_injection_validation` | Repeats the baseline before testing. It confirms only a newly introduced DBMS error signature or a stable numeric true/false response oracle. It performs no timing test, stacked statement, enumeration, extraction, or write. |
 | `reflection_analysis` | Starts with an alphanumeric reflection marker. For HTML responses it may inject a non-executable `<wraith-probe>` custom element; a parsed exact element confirms HTML injection, not JavaScript execution. Encoded or context-ambiguous reflection remains manual review. |
 | `secret_exposure` | Redacts every value. A complete private-key block, storage connection with account key, or URI containing explicit user/password material confirms public exposure without attempting authentication; other format matches remain suspected. |
+| `ssrf_validation` | Sends a unique public HTTPS callback URL through at most five SSRF candidates. It confirms only an exact token reported by the operator-controlled poll API. Callback/poll hosts must resolve exclusively to public addresses; no internal or metadata address is tested. |
+| `idor_validation` | Uses two distinct dedicated test identities and declared owned object IDs against at most three seed-origin candidates. It performs only read-only GETs and requires owner, cross-identity, other-owned-object, anonymous, and nonexistent-object controls before confirmation. |
 
 The shared inventory is enriched by DNS and HTTP reconnaissance, HTML/forms, Katana, JavaScript, source maps, robots/sitemaps, OpenAPI/Swagger, and GraphQL. Parameter classification queues bounded XSS, SQL injection, SSRF, redirect, traversal/file, and IDOR/BOLA work without asserting exploitability from a parameter name alone.
 

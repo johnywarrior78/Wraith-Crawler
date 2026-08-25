@@ -398,6 +398,20 @@ def finding_attack_mappings(
 ) -> list[dict[str, object]]:
     rules = list(FINDING_TECHNIQUE_RULES.get(finding_type, ()))
     metadata = metadata or {}
+    if validation_status == "confirmed" and finding_type in {"idor_bola", "ssrf"}:
+        rationale = (
+            "A read-only cross-identity differential confirmed object-level authorization bypass in the public application."
+            if finding_type == "idor_bola"
+            else "An exact public callback token confirmed server-side request behavior in the public application."
+        )
+        rules = [
+            FindingTechniqueRule(
+                rule.technique_id,
+                "observed_precondition" if rule.technique_id == "T1190" else rule.relationship,
+                rationale if rule.technique_id == "T1190" else rule.rationale,
+            )
+            for rule in rules
+        ]
     if finding_type == "secret_exposure":
         secret_type = str(metadata.get("secret_type") or "")
         if secret_type == "private_key":  # noqa: S105 - this is a secret classification

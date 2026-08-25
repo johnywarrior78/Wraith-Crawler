@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import func, select
 
+from wraith_crawler.config import ActiveValidationConfig
 from wraith_crawler.domain import EvidenceRecord, FindingCandidate, PluginResult, TargetInput
 from wraith_crawler.engine import ScanEngine
 from wraith_crawler.enums import (
@@ -16,6 +17,32 @@ from wraith_crawler.enums import (
 from wraith_crawler.persistence.models import Assessment, Finding, PluginExecution
 from wraith_crawler.plugins.base import AssessmentPlugin, PluginContext
 from wraith_crawler.plugins.registry import PluginRegistry
+
+
+def test_configuration_snapshot_never_persists_validation_secrets(database, config) -> None:
+    configured = config.model_copy(
+        update={
+            "validation": ActiveValidationConfig(
+                ssrf_callback_url="https://callback.example/events/{token}",
+                ssrf_poll_url="https://callback.example/api/{token}",
+                ssrf_poll_authorization="Bearer callback-secret",
+                idor_identity_a_cookie="session=identity-a-secret",
+                idor_identity_b_cookie="session=identity-b-secret",
+                idor_identity_a_object_id="object-a",
+                idor_identity_b_object_id="object-b",
+            )
+        }
+    )
+
+    snapshot = ScanEngine(database, configured)._safe_config_snapshot()
+
+    serialized = str(snapshot)
+    assert snapshot["validation"]["ssrf_callback_configured"] is True
+    assert snapshot["validation"]["idor_object_ids_configured"] is True
+    assert "callback.example" not in serialized
+    assert "callback-secret" not in serialized
+    assert "identity-a-secret" not in serialized
+    assert "object-a" not in serialized
 
 
 class SyntheticPlugin(AssessmentPlugin):

@@ -821,6 +821,28 @@ class ScanEngine:
         database = payload.get("database", {})
         database.pop("password", None)
         database.pop("url", None)
+        validation = self.config.validation
+        payload["validation"] = {
+            "ssrf_callback_configured": bool(validation.ssrf_callback_url),
+            "ssrf_poll_configured": bool(validation.ssrf_poll_url),
+            "ssrf_poll_authorization_configured": bool(
+                validation.ssrf_poll_authorization
+            ),
+            "ssrf_poll_attempts": validation.ssrf_poll_attempts,
+            "ssrf_poll_interval_seconds": validation.ssrf_poll_interval_seconds,
+            "idor_identity_a_configured": bool(
+                validation.idor_identity_a_authorization
+                or validation.idor_identity_a_cookie
+            ),
+            "idor_identity_b_configured": bool(
+                validation.idor_identity_b_authorization
+                or validation.idor_identity_b_cookie
+            ),
+            "idor_object_ids_configured": bool(
+                validation.idor_identity_a_object_id
+                and validation.idor_identity_b_object_id
+            ),
+        }
         return payload
 
     async def _optional_llm_enrichment(self, timed_results: list[Any]) -> list[dict[str, Any]]:

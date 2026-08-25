@@ -179,6 +179,14 @@ def test_scanners_run_with_service_account_home() -> None:
     assert 'run_as_application /usr/local/bin/nuclei -update-templates -silent' in installer
 
 
+def test_database_reconfigure_preserves_active_validation_secrets() -> None:
+    installer = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
+    function = installer.split("write_runtime_secret() {", 1)[1].split("\n}", 1)[0]
+    assert "preserved_validation" in function
+    assert "^WRAITH_(SSRF|IDOR)_[A-Z0-9_]+=" in function
+    assert "printf '%s\\n' \"$preserved_validation\"" in function
+
+
 def test_upgrade_doctor_runs_with_service_account_home() -> None:
     upgrade = (Path(__file__).resolve().parents[1] / "upgrade.sh").read_text()
     assert (

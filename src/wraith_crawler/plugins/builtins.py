@@ -3,16 +3,19 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import html
+import json
 import re
+import secrets
 import socket
 import ssl
 import time
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from html.parser import HTMLParser
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
+from pydantic import SecretStr
 
 from ..domain import (
     SENSITIVE_PARAMETER,
@@ -35,6 +38,7 @@ from ..enums import (
     Severity,
     ValidationStatus,
 )
+from ..scope import ScopeManager
 from .base import AssessmentPlugin, HTTPResponseSnapshot, PluginContext
 
 
@@ -2441,6 +2445,593 @@ class SQLInjectionValidationPlugin(AssessmentPlugin):
         return SequenceMatcher(None, normalized[0], normalized[1]).ratio()
 
 
+class SSRFValidationPlugin(AssessmentPlugin):
+    """Confirm outbound server requests through an operator-controlled public callback."""
+
+    name = "ssrf_validation"
+    description = "Public out-of-band callback validation for SSRF candidates"
+    requires = frozenset({"parameter_candidates"})
+    produces = frozenset({"ssrf_validation"})
+    profiles = frozenset({ScanProfile.STANDARD, ScanProfile.DEEP})
+    owasp = ("A10:2021",)
+    cwe = ("CWE-918",)
+    phase = PentestPhase.EXPLOITATION_VALIDATION
+    security_question = "Does the application make a server-side request to an operator-controlled public callback?"
+
+    async def run(self, context: PluginContext) -> PluginResult:
+        candidates = list(dict.fromkeys(context.queues.ssrf))[
+            : min(context.config.rate.max_candidates, 5)
+        ]
+        if not candidates:
+            return PluginResult(
+                plugin=self.name,
+                state=PluginState.NOT_APPLICABLE,
+                message="No SSRF candidates were discovered",
+            )
+        validation = context.config.validation
+        if not validation.ssrf_callback_url or not validation.ssrf_poll_url:
+            return PluginResult(
+                plugin=self.name,
+                state=PluginState.NOT_APPLICABLE,
+                message=(
+                    "Automatic SSRF validation requires WRAITH_SSRF_CALLBACK_URL and "
+                    "WRAITH_SSRF_POLL_URL templates"
+                ),
+            )
+        callback_template = validation.ssrf_callback_url.get_secret_value()
+        poll_template = validation.ssrf_poll_url.get_secret_value()
+        validation_token = "wraith-public-destination-check"  # noqa: S105 - DNS marker
+        if not await self._is_public_https_url(
+            callback_template.replace("{token}", validation_token)
+        ) or not await self._is_public_https_url(
+            poll_template.replace("{token}", validation_token)
+        ):
+            return self.blocked(
+                self.name,
+                FailureReason.CONFIGURATION_ERROR,
+                "SSRF callback and poll hosts must resolve exclusively to public addresses",
+            )
+
+        findings: list[FindingCandidate] = []
+        attempted = 0
+        completed = 0
+        poll_headers = {"User-Agent": "Wraith-Crawler/0.1 authorized-security-assessment"}
+        if validation.ssrf_poll_authorization:
+            poll_headers["Authorization"] = (
+                validation.ssrf_poll_authorization.get_secret_value()
+            )
+        timeout = min(context.config.rate.request_timeout_seconds, 10)
+        async with (
+            httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=False,
+                headers={"User-Agent": "Wraith-Crawler/0.1 authorized-security-assessment"},
+            ) as target_client,
+            httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=False,
+                headers=poll_headers,
+            ) as poll_client,
+        ):
+            for endpoint, parameter in candidates:
+                if not context.scope.check(endpoint).allowed:
+                    continue
+                token = secrets.token_urlsafe(18)
+                callback_url = callback_template.replace("{token}", token)
+                poll_url = poll_template.replace("{token}", token)
+                probe_url = _url_with_query_value(endpoint, parameter, callback_url)
+                target_status: int | None = None
+                attempted += 1
+                try:
+                    response = await target_client.get(probe_url)
+                except httpx.HTTPError:
+                    response = None
+                if response is not None:
+                    completed += 1
+                    target_status = response.status_code
+
+                observed_attempt: int | None = None
+                for poll_attempt in range(1, validation.ssrf_poll_attempts + 1):
+                    if poll_attempt > 1 and validation.ssrf_poll_interval_seconds:
+                        await asyncio.sleep(validation.ssrf_poll_interval_seconds)
+                    attempted += 1
+                    try:
+                        poll_response = await poll_client.get(poll_url)
+                    except httpx.HTTPError:
+                        continue
+                    completed += 1
+                    if poll_response.status_code != 200:
+                        continue
+                    try:
+                        payload = poll_response.json()
+                    except ValueError:
+                        continue
+                    observed_token = payload.get("token") if isinstance(payload, dict) else None
+                    if (
+                        isinstance(payload, dict)
+                        and payload.get("observed") is True
+                        and isinstance(observed_token, str)
+                        and secrets.compare_digest(observed_token, token)
+                    ):
+                        observed_attempt = poll_attempt
+                        break
+                if observed_attempt is None:
+                    continue
+                token_fingerprint = hashlib.sha256(token.encode()).hexdigest()
+                findings.append(
+                    FindingCandidate(
+                        finding_type="ssrf",
+                        family="ssrf",
+                        title="Server-side request forgery validated by public callback",
+                        description=(
+                            "A unique URL supplied through the candidate parameter was fetched "
+                            "by the target and observed by the operator-controlled callback. No "
+                            "private, loopback, link-local, multicast, or reserved destination was used."
+                        ),
+                        asset=_origin(endpoint),
+                        affected_endpoints=[endpoint],
+                        parameters=[parameter],
+                        severity=Severity.HIGH,
+                        confidence=Confidence.CONFIRMED,
+                        validation_status=ValidationStatus.CONFIRMED,
+                        evidence=[
+                            EvidenceRecord(
+                                kind="ssrf_oast_callback",
+                                summary=(
+                                    "Operator-controlled callback reported the exact unique "
+                                    f"token for parameter {parameter}"
+                                ),
+                                location=endpoint,
+                                method="GET",
+                                parameter=parameter,
+                                status_code=target_status,
+                                matched_indicator="exact out-of-band callback token",
+                                request={
+                                    "parameter": parameter,
+                                    "callback_host_fingerprint": hashlib.sha256(
+                                        (urlsplit(callback_template).hostname or "").encode()
+                                    ).hexdigest(),
+                                    "token_fingerprint": token_fingerprint,
+                                },
+                                response={
+                                    "target_status": target_status,
+                                    "callback_observed": True,
+                                    "poll_attempt": observed_attempt,
+                                },
+                                fingerprint=token_fingerprint,
+                            )
+                        ],
+                        source_plugins=[self.name],
+                        cwe=["CWE-918"],
+                        owasp=["A10:2021"],
+                        remediation=(
+                            "Allowlist outbound destinations and schemes, resolve and validate "
+                            "addresses after redirects, and block private and metadata networks."
+                        ),
+                        metadata={
+                            "validation_boundary": (
+                                "Public operator-controlled callback only; no internal address probing"
+                            )
+                        },
+                    )
+                )
+        return self.success(
+            self.name,
+            capabilities_produced=set(self.produces),
+            findings=findings,
+            tests_attempted=attempted,
+            tests_completed=completed,
+            metrics={
+                "candidates": len(candidates),
+                "requests": attempted,
+                "failed_requests": attempted - completed,
+                "confirmed": len(findings),
+            },
+        )
+
+    @staticmethod
+    async def _is_public_https_url(url: str) -> bool:
+        parts = urlsplit(url)
+        if parts.scheme != "https" or not parts.hostname:
+            return False
+        if not ScopeManager.is_public_address(parts.hostname):
+            return False
+        try:
+            addresses = await asyncio.to_thread(
+                socket.getaddrinfo,
+                parts.hostname,
+                parts.port or 443,
+                type=socket.SOCK_STREAM,
+            )
+        except (OSError, UnicodeError):
+            return False
+        return bool(addresses) and all(
+            ScopeManager.is_public_address(str(sockaddr[0]))
+            for _family, _type, _protocol, _canonical, sockaddr in addresses
+        )
+
+
+class IDORValidationPlugin(AssessmentPlugin):
+    """Confirm cross-identity reads using declared test-object ownership."""
+
+    name = "idor_validation"
+    description = "Read-only two-identity differential validation for IDOR/BOLA candidates"
+    requires = frozenset({"parameter_candidates"})
+    produces = frozenset({"idor_validation"})
+    profiles = frozenset({ScanProfile.STANDARD, ScanProfile.DEEP})
+    owasp = ("A01:2021",)
+    cwe = ("CWE-639",)
+    phase = PentestPhase.EXPLOITATION_VALIDATION
+    security_question = "Can one approved test identity read an object declared as owned by the other identity?"
+
+    async def run(self, context: PluginContext) -> PluginResult:
+        candidates = list(dict.fromkeys(context.queues.idor))[
+            : min(context.config.rate.max_candidates, 3)
+        ]
+        if not candidates:
+            return PluginResult(
+                plugin=self.name,
+                state=PluginState.NOT_APPLICABLE,
+                message="No IDOR/BOLA candidates were discovered",
+            )
+        configured = self._configuration(context)
+        if configured is None:
+            return PluginResult(
+                plugin=self.name,
+                state=PluginState.NOT_APPLICABLE,
+                message=(
+                    "Automatic IDOR validation requires two distinct test identities and "
+                    "their declared object IDs"
+                ),
+            )
+        headers_a, headers_b, object_a, object_b = configured
+        findings: list[FindingCandidate] = []
+        attempted = 0
+        completed = 0
+        timeout = min(context.config.rate.request_timeout_seconds, 8)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            for endpoint, parameter in candidates:
+                if _origin(endpoint) != _origin(context.target.url):
+                    continue
+                location, method = self._candidate_context(context, endpoint, parameter)
+                if location not in {"query", "path"} or method != "GET":
+                    continue
+                directions = (
+                    (
+                        "identity_a",
+                        headers_a,
+                        object_a,
+                        "identity_b",
+                        headers_b,
+                        object_b,
+                    ),
+                    (
+                        "identity_b",
+                        headers_b,
+                        object_b,
+                        "identity_a",
+                        headers_a,
+                        object_a,
+                    ),
+                )
+                for (
+                    owner_label,
+                    owner_headers,
+                    object_id,
+                    cross_label,
+                    cross_headers,
+                    cross_owned_object_id,
+                ) in directions:
+                    test_url = self._candidate_url(endpoint, parameter, location, object_id)
+                    if test_url is None or not context.scope.check(test_url).allowed:
+                        continue
+
+                    async def request(
+                        headers: dict[str, str], url: str = test_url
+                    ) -> httpx.Response | None:
+                        nonlocal attempted, completed
+                        attempted += 1
+                        try:
+                            result = await client.get(url, headers=headers)
+                        except httpx.HTTPError:
+                            return None
+                        completed += 1
+                        return result
+
+                    owner_response = await request(owner_headers)
+                    cross_response = await request(cross_headers)
+                    anonymous_response = await request(
+                        {"User-Agent": "Wraith-Crawler/0.1 authorized-security-assessment"}
+                    )
+                    cross_owned_url = self._candidate_url(
+                        endpoint,
+                        parameter,
+                        location,
+                        cross_owned_object_id,
+                    )
+                    if cross_owned_url is None or not context.scope.check(
+                        cross_owned_url
+                    ).allowed:
+                        continue
+                    cross_owned_response = await request(cross_headers, cross_owned_url)
+                    invalid_id = self._invalid_object_id(object_id)
+                    invalid_url = self._candidate_url(
+                        endpoint, parameter, location, invalid_id
+                    )
+                    if invalid_url is None or not context.scope.check(invalid_url).allowed:
+                        continue
+                    invalid_response = await request(owner_headers, invalid_url)
+                    confirmation = self._confirmed_differential(
+                        owner_response,
+                        cross_response,
+                        anonymous_response,
+                        invalid_response,
+                        cross_owned_response,
+                    )
+                    if confirmation is None:
+                        continue
+                    (
+                        owner_body,
+                        cross_body,
+                        similarity,
+                        anonymous_similarity,
+                        invalid_similarity,
+                    ) = confirmation
+                    object_fingerprint = hashlib.sha256(object_id.encode()).hexdigest()
+                    findings.append(
+                        FindingCandidate(
+                            finding_type="idor_bola",
+                            family="access_control",
+                            title="Cross-identity object access validated",
+                            description=(
+                                f"{cross_label} received the same protected object response as "
+                                f"the declared owner {owner_label}, while an anonymous control "
+                                "was denied or materially different. Only read-only GET requests "
+                                "were performed."
+                            ),
+                            asset=_origin(endpoint),
+                            affected_endpoints=[endpoint],
+                            parameters=[parameter],
+                            severity=Severity.HIGH,
+                            confidence=Confidence.CONFIRMED,
+                            validation_status=ValidationStatus.CONFIRMED,
+                            evidence=[
+                                EvidenceRecord(
+                                    kind="cross_identity_differential",
+                                    summary=(
+                                        f"{cross_label} reproduced {owner_label}'s response for "
+                                        "an operator-declared owned object"
+                                    ),
+                                    location=endpoint,
+                                    method="GET",
+                                    parameter=parameter,
+                                    status_code=owner_response.status_code,
+                                    matched_indicator="owner and cross-identity responses equivalent",
+                                    request={
+                                        "owner_identity": owner_label,
+                                        "cross_identity": cross_label,
+                                        "object_identifier_fingerprint": object_fingerprint,
+                                        "authentication_material_persisted": False,
+                                    },
+                                    response={
+                                        "owner_status": owner_response.status_code,
+                                        "cross_identity_status": cross_response.status_code,
+                                        "anonymous_status": anonymous_response.status_code,
+                                        "owner_cross_similarity": round(similarity, 4),
+                                        "owner_anonymous_similarity": round(
+                                            anonymous_similarity, 4
+                                        ),
+                                        "owner_invalid_object_similarity": round(
+                                            invalid_similarity, 4
+                                        ),
+                                        "invalid_object_status": invalid_response.status_code,
+                                        "other_owned_object_status": (
+                                            cross_owned_response.status_code
+                                        ),
+                                        "owner_response_fingerprint": hashlib.sha256(
+                                            owner_body.encode()
+                                        ).hexdigest(),
+                                        "cross_response_fingerprint": hashlib.sha256(
+                                            cross_body.encode()
+                                        ).hexdigest(),
+                                    },
+                                )
+                            ],
+                            source_plugins=[self.name],
+                            cwe=["CWE-639"],
+                            owasp=["A01:2021"],
+                            remediation=(
+                                "Enforce object-level authorization for every request using the "
+                                "authenticated subject and server-side ownership or entitlement data."
+                            ),
+                            metadata={
+                                "validation_boundary": (
+                                    "Read-only GET with two operator-approved test identities; "
+                                    "credentials and object IDs are not persisted"
+                                ),
+                                "sensitive_context": True,
+                            },
+                        )
+                    )
+                    break
+        return self.success(
+            self.name,
+            capabilities_produced=set(self.produces),
+            findings=findings,
+            tests_attempted=attempted,
+            tests_completed=completed,
+            metrics={
+                "candidates": len(candidates),
+                "requests": attempted,
+                "failed_requests": attempted - completed,
+                "confirmed": len(findings),
+            },
+        )
+
+    @staticmethod
+    def _identity_headers(
+        authorization: SecretStr | None, cookie: SecretStr | None
+    ) -> dict[str, str] | None:
+        if not authorization and not cookie:
+            return None
+        headers = {"User-Agent": "Wraith-Crawler/0.1 authorized-security-assessment"}
+        if authorization:
+            headers["Authorization"] = authorization.get_secret_value()
+        if cookie:
+            headers["Cookie"] = cookie.get_secret_value()
+        return headers
+
+    @classmethod
+    def _configuration(
+        cls, context: PluginContext
+    ) -> tuple[dict[str, str], dict[str, str], str, str] | None:
+        validation = context.config.validation
+        headers_a = cls._identity_headers(
+            validation.idor_identity_a_authorization,
+            validation.idor_identity_a_cookie,
+        )
+        headers_b = cls._identity_headers(
+            validation.idor_identity_b_authorization,
+            validation.idor_identity_b_cookie,
+        )
+        if (
+            headers_a is None
+            or headers_b is None
+            or not validation.idor_identity_a_object_id
+            or not validation.idor_identity_b_object_id
+        ):
+            return None
+        object_a = validation.idor_identity_a_object_id.get_secret_value()
+        object_b = validation.idor_identity_b_object_id.get_secret_value()
+        identity_a = json.dumps(headers_a, sort_keys=True)
+        identity_b = json.dumps(headers_b, sort_keys=True)
+        if (
+            secrets.compare_digest(identity_a, identity_b)
+            or not object_a
+            or not object_b
+            or secrets.compare_digest(object_a, object_b)
+        ):
+            return None
+        return headers_a, headers_b, object_a, object_b
+
+    @staticmethod
+    def _candidate_context(
+        context: PluginContext, endpoint: str, parameter: str
+    ) -> tuple[str | None, str]:
+        for record in context.inventory.endpoints.values():
+            if record.url != endpoint:
+                continue
+            for item in record.parameters:
+                if item.name == parameter:
+                    return item.location, record.method.upper()
+            return None, record.method.upper()
+        parts = urlsplit(endpoint)
+        if parameter in dict(parse_qsl(parts.query, keep_blank_values=True)):
+            return "query", "GET"
+        if re.fullmatch(r"object_id_[0-9]+", parameter) or f"{{{parameter}}}" in parts.path:
+            return "path", "GET"
+        return None, "GET"
+
+    @staticmethod
+    def _candidate_url(
+        endpoint: str, parameter: str, location: str, object_id: str
+    ) -> str | None:
+        if location == "query":
+            return _url_with_query_value(endpoint, parameter, object_id)
+        parts = urlsplit(endpoint)
+        encoded = quote(object_id, safe="")
+        placeholder = f"{{{parameter}}}"
+        if placeholder in parts.path:
+            path = parts.path.replace(placeholder, encoded, 1)
+            return urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+        match = re.fullmatch(r"object_id_([0-9]+)", parameter)
+        if not match:
+            return None
+        ordinal = int(match.group(1))
+        segments = parts.path.split("/")
+        positions = [index for index, segment in enumerate(segments) if segment]
+        if ordinal < 1 or ordinal > len(positions):
+            return None
+        segments[positions[ordinal - 1]] = encoded
+        return urlunsplit((parts.scheme, parts.netloc, "/".join(segments), parts.query, ""))
+
+    @staticmethod
+    def _invalid_object_id(object_id: str) -> str:
+        if re.fullmatch(r"[0-9]+", object_id):
+            return str(int(object_id) + 982_451_653)
+        return f"wraith-missing-{secrets.token_hex(8)}"
+
+    @classmethod
+    def _confirmed_differential(
+        cls,
+        owner: httpx.Response | None,
+        cross: httpx.Response | None,
+        anonymous: httpx.Response | None,
+        invalid: httpx.Response | None,
+        other_owned: httpx.Response | None,
+    ) -> tuple[str, str, float, float, float] | None:
+        if (
+            owner is None
+            or cross is None
+            or anonymous is None
+            or invalid is None
+            or other_owned is None
+        ):
+            return None
+        if owner.status_code not in range(200, 300) or cross.status_code != owner.status_code:
+            return None
+        owner_body = cls._normalized_body(owner)
+        cross_body = cls._normalized_body(cross)
+        anonymous_body = cls._normalized_body(anonymous)
+        invalid_body = cls._normalized_body(invalid)
+        other_owned_body = cls._normalized_body(other_owned)
+        if (
+            len(owner_body) < 8
+            or cls._looks_like_error_response(owner)
+            or other_owned.status_code not in range(200, 300)
+            or cls._looks_like_error_response(other_owned)
+            or secrets.compare_digest(owner_body, other_owned_body)
+        ):
+            return None
+        similarity = SequenceMatcher(None, owner_body, cross_body).ratio()
+        anonymous_similarity = SequenceMatcher(None, owner_body, anonymous_body).ratio()
+        invalid_similarity = SequenceMatcher(None, owner_body, invalid_body).ratio()
+        anonymous_denied = anonymous.status_code in {401, 403} or (
+            anonymous.status_code != owner.status_code or anonymous_similarity <= 0.8
+        )
+        invalid_rejected = invalid.status_code != owner.status_code or invalid_similarity <= 0.8
+        if similarity < 0.98 or not anonymous_denied or not invalid_rejected:
+            return None
+        return owner_body, cross_body, similarity, anonymous_similarity, invalid_similarity
+
+    @staticmethod
+    def _looks_like_error_response(response: httpx.Response) -> bool:
+        if "json" not in response.headers.get("content-type", "").lower():
+            return False
+        try:
+            payload = response.json()
+        except ValueError:
+            return False
+        if not isinstance(payload, dict):
+            return False
+        keys = {str(key).lower() for key in payload}
+        return bool(keys.intersection({"error", "errors"})) and not keys.intersection(
+            {"data", "id", "items", "results"}
+        )
+
+    @staticmethod
+    def _normalized_body(response: httpx.Response) -> str:
+        body = response.text[:200_000]
+        if "json" in response.headers.get("content-type", "").lower():
+            try:
+                return json.dumps(response.json(), sort_keys=True, separators=(",", ":"))[
+                    :200_000
+                ]
+            except ValueError:
+                pass
+        return re.sub(r"\s+", " ", body).strip()
+
+
 class ReflectionAnalysisPlugin(AssessmentPlugin):
     name = "reflection_analysis"
     description = "Deterministic reflection and inert HTML-injection validation"
@@ -4264,6 +4855,8 @@ BUILTIN_PLUGINS = (
     GraphQLDiscoveryPlugin,
     AnonymousAPIAccessPlugin,
     SQLInjectionValidationPlugin,
+    SSRFValidationPlugin,
+    IDORValidationPlugin,
     ReflectionAnalysisPlugin,
     RedirectTraversalAnalysisPlugin,
 )

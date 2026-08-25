@@ -302,7 +302,12 @@ install_application() {
 }
 
 write_runtime_secret() {
-  local database_url
+  local database_url preserved_validation=""
+  if [[ -f "$CONFIG_DIR/runtime.env" ]]; then
+    preserved_validation="$(
+      grep -E '^WRAITH_(SSRF|IDOR)_[A-Z0-9_]+=' "$CONFIG_DIR/runtime.env" || true
+    )"
+  fi
   database_url="$(DB_HOST="$DB_HOST" DB_PORT="$DB_PORT" DB_NAME="$DB_NAME" DB_USER="$DB_USER" DB_PASSWORD="$DB_PASSWORD" "$PYTHON_BIN" - <<'PY'
 import os
 from sqlalchemy.engine import URL
@@ -319,6 +324,9 @@ PY
     printf 'WRAITH_ENVIRONMENT=production\n'
     printf 'WRAITH_CONFIG=%q\n' "$CONFIG_DIR/config.yaml"
     printf 'WRAITH_PYTHON_EXECUTABLE=%q\n' "$PYTHON_BIN"
+    if [[ -n "$preserved_validation" ]]; then
+      printf '%s\n' "$preserved_validation"
+    fi
   } > "$CONFIG_DIR/runtime.env"
   install -o root -g "$APP_USER" -m 0640 "$SOURCE_DIR/config.example.yaml" "$CONFIG_DIR/config.yaml"
   chown root:"$APP_USER" "$CONFIG_DIR/runtime.env"

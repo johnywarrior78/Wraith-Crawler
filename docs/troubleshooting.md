@@ -18,6 +18,8 @@ Common cases:
 - Metabase repeatedly resets connections and never becomes healthy: a container using bridge networking cannot reach host PostgreSQL at `127.0.0.1`. Current Linux deployments use host networking with Metabase Jetty bound to `127.0.0.1`, so both the application database and reporting database remain local-only. On failure, the installer prints the last 120 container log lines.
 - reporting views missing: run `alembic upgrade head` as the application role, then rerun doctor.
 - optional scanner disabled: install its official binary or correct the configured path; other plugins will continue.
+- `ssrf_validation` is `not_applicable`: configure both public HTTPS callback templates in the protected runtime environment. Confirm that the poll API returns the exact callback token only after observing the callback path.
+- `idor_validation` is `not_applicable`: configure two distinct dedicated test sessions and two distinct owned object IDs. The validator intentionally refuses anonymous-only or single-session inference.
 - Katana timeout: inspect the Katana plugin execution. Seed HTTP, TLS, headers, Nuclei, and Nikto remain independent.
 - Metabase unhealthy: inspect `docker compose ... logs metabase`, its metadata database, and `/api/health`.
 - suspected finding: use the manual-review queue and preserve the documented evidence boundary.

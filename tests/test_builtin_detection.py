@@ -195,4 +195,10 @@ def test_directory_listing_candidates_are_derived_from_discovered_paths() -> Non
 
 def test_default_registry_exposes_cms_and_directory_plugins() -> None:
     names = {plugin.name for plugin in build_default_registry().all()}
-    assert {"cookie_security", "cms_detection", "directory_listing"}.issubset(names)
+    assert {
+        "cookie_security",
+        "cms_detection",
+        "directory_listing",
+        "ssrf_validation",
+        "idor_validation",
+    }.issubset(names)

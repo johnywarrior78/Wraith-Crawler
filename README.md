@@ -13,6 +13,7 @@ It is designed for repeatable assessment workflows where scope, evidence, scanne
 - Phase-driven workflow: Reconnaissance → Scanning → Enumeration → Safe Validation → Analysis → Attack Path → Post-Exploitation Reasoning.
 - Built-in checks for HTTP behavior, TLS, headers, session cookies, CORS, forms, JavaScript, APIs, management/debug/health surfaces, directory listings, CMS/technology fingerprints, exposed files, and manual-review candidates, plus bounded SQL-error/boolean and inert HTML-injection confirmation.
 - Integrated ProjectDiscovery HTTPX, Katana, Nuclei, Dalfox, SQLMap, Nikto, and Retire.js adapters.
+- Optional automatic SSRF proof through an operator-controlled public callback and read-only IDOR/BOLA proof with two dedicated test identities.
 - Evidence-backed finding lifecycle, scan-specific OWASP coverage, MITRE ATT&CK mappings, attacker narratives, attack paths, priorities, and scan history.
 - PostgreSQL persistence with Alembic migrations and stable read-only reporting views.
 - PDF and Excel reports, REST API, and nine provisioned Metabase dashboards.
@@ -88,7 +89,7 @@ sudo wraith-crawler report ASSESSMENT_ID --format both --output output
 
 Target files accept one absolute `http://` or `https://` URL per line, ignore blank lines and comments, canonicalize URLs, and deduplicate entries. Use an absolute file path readable by the service account.
 
-Read the complete [CLI reference](docs/cli.md), [plugin contracts](docs/plugins.md), and [security model](docs/security-model.md) before operating the scanner.
+Read the complete [CLI reference](docs/cli.md), [plugin contracts](docs/plugins.md), [automatic SSRF/IDOR validation guide](docs/active-validation.md), and [security model](docs/security-model.md) before operating the scanner.
 
 ## Services and outputs
 
@@ -121,6 +122,7 @@ Before submitting changes, read [CONTRIBUTING.md](CONTRIBUTING.md) and the [deve
 
 ## Documentation
 
+- [Automatic SSRF and IDOR validation](docs/active-validation.md)
 - [Architecture](docs/architecture.md)
 - [Attack paths](docs/attack-paths.md)
 - [Backup and restore](docs/backup-restore.md)

@@ -4,7 +4,13 @@ import pytest
 from sqlalchemy.engine import make_url
 
 from wraith_crawler.cli import build_config, main, parser
-from wraith_crawler.config import AppConfig, DatabaseConfig, ToolConfig
+from wraith_crawler.config import (
+    ActiveValidationConfig,
+    AppConfig,
+    DatabaseConfig,
+    ToolConfig,
+    load_config,
+)
 from wraith_crawler.domain import FindingCandidate, TargetInput, canonical_url, redact_text
 from wraith_crawler.enums import Confidence, Severity, ValidationStatus
 from wraith_crawler.scope import ScopeManager
@@ -101,6 +107,60 @@ def test_nuclei_target_mode_is_bounded_to_supported_choices() -> None:
     assert ToolConfig(nuclei_target_mode="endpoints").nuclei_target_mode == "endpoints"
     with pytest.raises(ValueError):
         ToolConfig(nuclei_target_mode="unbounded")
+
+
+def test_active_validation_secrets_load_from_protected_environment(monkeypatch) -> None:
+    monkeypatch.setenv(
+        "WRAITH_SSRF_CALLBACK_URL", "https://callback.example/events/{token}"
+    )
+    monkeypatch.setenv("WRAITH_SSRF_POLL_URL", "https://callback.example/api/{token}")
+    monkeypatch.setenv("WRAITH_IDOR_IDENTITY_A_COOKIE", "session=identity-a-secret")
+    monkeypatch.setenv("WRAITH_IDOR_IDENTITY_B_COOKIE", "session=identity-b-secret")
+    monkeypatch.setenv("WRAITH_IDOR_IDENTITY_A_OBJECT_ID", "owner-a")
+    monkeypatch.setenv("WRAITH_IDOR_IDENTITY_B_OBJECT_ID", "owner-b")
+
+    config = load_config()
+
+    assert config.validation.ssrf_callback_url is not None
+    assert (
+        config.validation.ssrf_callback_url.get_secret_value()
+        == "https://callback.example/events/{token}"
+    )
+    assert config.validation.idor_identity_a_cookie is not None
+    assert config.validation.idor_identity_a_cookie.get_secret_value().endswith(
+        "identity-a-secret"
+    )
+    assert "identity-a-secret" not in repr(config)
+
+
+def test_ssrf_callback_templates_require_credential_free_https() -> None:
+    with pytest.raises(ValueError):
+        ActiveValidationConfig(
+            ssrf_callback_url="http://callback.example/events/{token}"
+        )
+    with pytest.raises(ValueError):
+        ActiveValidationConfig(
+            ssrf_callback_url="https://user:pass@callback.example/events/{token}"
+        )
+    with pytest.raises(ValueError):
+        ActiveValidationConfig(ssrf_callback_url="https://callback.example/no-placeholder")
+    with pytest.raises(ValueError):
+        ActiveValidationConfig(
+            ssrf_callback_url=(
+                "https://callback.example/events/{token}?api_key=must-use-auth-header"
+            )
+        )
+    assert ActiveValidationConfig(
+        ssrf_callback_url="https://callback.example/events?token={token}"
+    ).ssrf_callback_url is not None
+
+
+def test_ssrf_callback_and_poll_templates_must_be_separate() -> None:
+    with pytest.raises(ValueError):
+        ActiveValidationConfig(
+            ssrf_callback_url="https://callback.example/events/{token}",
+            ssrf_poll_url="https://CALLBACK.example:443/events/{token}",
+        )
 
 
 def test_report_output_is_accepted_after_subcommand() -> None:

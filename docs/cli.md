@@ -21,6 +21,8 @@ Target files ignore blank lines and lines beginning with `#`, canonicalize URLs,
 
 `--plugin` may be repeated to select capabilities. `--exclude-plugin` may be repeated. `--profile`, `--llm`, `--llm-model`, `--environment`, `--output`, and `--verbose` control the assessment. `WRAITH_DATABASE_URL` is preferred over `--database-url` because command arguments may be visible to other local users.
 
+Automatic `ssrf_validation` and `idor_validation` are included in standard/deep assessments but become applicable only when their protected callback or test-identity settings are present. Configure them through `/etc/wraith-crawler/runtime.env`, never CLI arguments; see [Automatic SSRF and IDOR Validation](active-validation.md).
+
 Every successful target prints its persisted assessment ID. A fully failed batch exits nonzero; partial batch success still exposes failed targets in output.
 
 The focused detection workflow includes its declared prerequisites: `seed_http` captures the initial response, `html_discovery` supplies evidence-derived in-scope paths, `cookie_security` inventories likely authentication/session cookies without retaining their values, `cms_detection` applies passive multi-signal fingerprints, and `directory_listing` performs bounded GET checks against at most 10 discovered directory candidates.

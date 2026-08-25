@@ -27,6 +27,11 @@ tools:
   retire: /usr/local/bin/retire
   # auto/origins deduplicates to origins; endpoints preserves bounded discovered URLs.
   nuclei_target_mode: auto
+validation:
+  # Callback URLs, API authorization, test-session credentials, and owned object IDs
+  # must be supplied through the protected WRAITH_* runtime environment variables.
+  ssrf_poll_attempts: 3
+  ssrf_poll_interval_seconds: 1.0
 llm:
   enabled: false
   provider: ollama

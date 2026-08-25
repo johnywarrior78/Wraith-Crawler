@@ -21,11 +21,11 @@ OWASP_COVERAGE: tuple[CoverageEntry, ...] = (
     CoverageEntry(
         "A01:2021",
         "Broken Access Control",
-        ("idor_bola_analysis", "auth_discovery", "management_interfaces"),
+        ("idor_bola_analysis", "idor_validation", "auth_discovery", "management_interfaces"),
         ("CWE-200", "CWE-284", "CWE-639"),
         "partial",
         "candidate_to_confirmed",
-        "Authorization differences often require authenticated multi-user testing.",
+        "Automatic confirmation requires two approved test identities and declared owned objects.",
     ),
     CoverageEntry(
         "A02:2021",
@@ -39,7 +39,14 @@ OWASP_COVERAGE: tuple[CoverageEntry, ...] = (
     CoverageEntry(
         "A03:2021",
         "Injection",
-        ("sqlmap", "dalfox", "parameter_analysis", "path_traversal"),
+        (
+            "sql_injection_validation",
+            "sqlmap",
+            "reflection_analysis",
+            "dalfox",
+            "parameter_analysis",
+            "path_traversal",
+        ),
         ("CWE-79", "CWE-89", "CWE-22"),
         "partial",
         "safe_active_validation",
@@ -102,11 +109,11 @@ OWASP_COVERAGE: tuple[CoverageEntry, ...] = (
     CoverageEntry(
         "A10:2021",
         "Server-Side Request Forgery",
-        ("ssrf_candidate_analysis",),
+        ("ssrf_candidate_analysis", "ssrf_validation"),
         ("CWE-918",),
         "partial",
         "safe_external_validation",
-        "Private/internal network probes require separate explicit authorization.",
+        "Confirmation requires an operator-controlled public callback; internal networks are not probed.",
     ),
 )
 
