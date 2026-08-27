@@ -30,6 +30,13 @@ def test_configuration_snapshot_never_persists_validation_secrets(database, conf
                 idor_identity_b_cookie="session=identity-b-secret",
                 idor_identity_a_object_id="object-a",
                 idor_identity_b_object_id="object-b",
+                traversal_canary_path="../../fixtures/wraith-canary.txt",
+                traversal_canary_token="wraith-canary-engine-secret",
+                xxe_endpoint_url="https://example.com/xml/parse",
+                xxe_body_template="<request>{wraith_entity}</request>",
+                xxe_authorization="Bearer xxe-secret",
+                jwt_read_only_url="https://example.com/api/me",
+                jwt_authorization="Bearer header.payload.signature",
             )
         }
     )
@@ -39,10 +46,17 @@ def test_configuration_snapshot_never_persists_validation_secrets(database, conf
     serialized = str(snapshot)
     assert snapshot["validation"]["ssrf_callback_configured"] is True
     assert snapshot["validation"]["idor_object_ids_configured"] is True
+    assert snapshot["validation"]["traversal_canary_configured"] is True
+    assert snapshot["validation"]["xxe_fixture_configured"] is True
+    assert snapshot["validation"]["jwt_fixture_configured"] is True
     assert "callback.example" not in serialized
     assert "callback-secret" not in serialized
     assert "identity-a-secret" not in serialized
     assert "object-a" not in serialized
+    assert "wraith-canary-engine-secret" not in serialized
+    assert "xml/parse" not in serialized
+    assert "xxe-secret" not in serialized
+    assert "header.payload.signature" not in serialized
 
 
 class SyntheticPlugin(AssessmentPlugin):

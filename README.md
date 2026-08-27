@@ -14,6 +14,7 @@ It is designed for repeatable assessment workflows where scope, evidence, scanne
 - Built-in checks for HTTP behavior, TLS, headers, session cookies, CORS, forms, JavaScript, APIs, management/debug/health surfaces, directory listings, CMS/technology fingerprints, exposed files, and manual-review candidates, plus bounded SQL-error/boolean and inert HTML-injection confirmation.
 - Integrated ProjectDiscovery HTTPX, Katana, Nuclei, Dalfox, SQLMap, Nikto, and Retire.js adapters.
 - Optional automatic SSRF proof through an operator-controlled public callback and read-only IDOR/BOLA proof with two dedicated test identities.
+- Explicit `active_safe` profile for arithmetic-only SSTI, inert CRLF, public-callback XXE, operator-canary traversal, and unsigned-JWT confirmation.
 - Evidence-backed finding lifecycle, scan-specific OWASP coverage, MITRE ATT&CK mappings, attacker narratives, attack paths, priorities, and scan history.
 - PostgreSQL persistence with Alembic migrations and stable read-only reporting views.
 - PDF and Excel reports, REST API, and nine provisioned Metabase dashboards.
@@ -59,6 +60,7 @@ Run a standard assessment against an explicitly authorized target:
 
 ```bash
 sudo wraith-crawler --url https://authorized.example --profile standard
+sudo wraith-crawler --url https://authorized.example --profile active_safe --verbose
 ```
 
 The standard and deep profiles actively validate discovered query candidates. Confirmed SQL injection checks use only database-error or stable true/false response oracles; they do not enumerate or dump data. HTML injection is confirmed with a non-executable custom element, while Dalfox remains responsible for asserting executable XSS.
@@ -123,6 +125,7 @@ Before submitting changes, read [CONTRIBUTING.md](CONTRIBUTING.md) and the [deve
 ## Documentation
 
 - [Automatic SSRF and IDOR validation](docs/active-validation.md)
+- [Active-safe validation profile](docs/active-safe.md)
 - [Architecture](docs/architecture.md)
 - [Attack paths](docs/attack-paths.md)
 - [Backup and restore](docs/backup-restore.md)

@@ -21,6 +21,7 @@ Common cases:
 - optional scanner disabled: install its official binary or correct the configured path; other plugins will continue.
 - `ssrf_validation` is `not_applicable`: configure both public HTTPS callback templates in the protected runtime environment. Confirm that the poll API returns the exact callback token only after observing the callback path.
 - `idor_validation` is `not_applicable`: configure two distinct dedicated test sessions and two distinct owned object IDs. The validator intentionally refuses anonymous-only or single-session inference.
+- active-safe plugin is `not_applicable`: confirm the scan uses `--profile active_safe`. XXE, traversal, and JWT also require their protected proof fixtures from [the active-safe guide](active-safe.md); SSTI and CRLF require discovered same-origin GET query parameters.
 - Katana timeout: inspect the Katana plugin execution. Seed HTTP, TLS, headers, Nuclei, and Nikto remain independent.
 - Metabase unhealthy: inspect `docker compose ... logs metabase`, its metadata database, and `/api/health`.
 - suspected finding: use the manual-review queue and preserve the documented evidence boundary.

@@ -122,6 +122,46 @@ ATTACK_TECHNIQUES: dict[str, AttackTechnique] = {
 
 
 FINDING_TECHNIQUE_RULES: dict[str, tuple[FindingTechniqueRule, ...]] = {
+    "server_side_template_injection": (
+        FindingTechniqueRule(
+            "T1190",
+            "observed_precondition",
+            "A public-facing application evaluated operator-controlled server template syntax.",
+        ),
+    ),
+    "http_response_splitting": (
+        FindingTechniqueRule(
+            "T1190",
+            "observed_precondition",
+            "A public-facing application accepted crafted input into an HTTP response header boundary.",
+        ),
+    ),
+    "xml_external_entity": (
+        FindingTechniqueRule(
+            "T1190",
+            "observed_precondition",
+            "A public XML parser resolved an operator-controlled external entity.",
+        ),
+    ),
+    "path_traversal": (
+        FindingTechniqueRule(
+            "T1190",
+            "observed_precondition",
+            "A public-facing application retrieved an operator canary outside its intended path mapping.",
+        ),
+        FindingTechniqueRule(
+            "T1005",
+            "could_enable",
+            "Successful traversal can enable collection of files from the application host.",
+        ),
+    ),
+    "jwt_unsigned_token_accepted": (
+        FindingTechniqueRule(
+            "T1190",
+            "observed_precondition",
+            "A public-facing authentication boundary accepted an unsigned application token.",
+        ),
+    ),
     "sql_injection": (
         FindingTechniqueRule(
             "T1190",
@@ -358,6 +398,11 @@ FINDING_TECHNIQUE_RULES: dict[str, tuple[FindingTechniqueRule, ...]] = {
 
 CAPABILITY_TECHNIQUES: dict[str, tuple[str, ...]] = {
     "sql_query_manipulation": ("T1190", "T1213.006"),
+    "server_template_evaluation": ("T1190",),
+    "response_header_injection": ("T1190",),
+    "external_entity_resolution": ("T1190",),
+    "file_access_boundary_bypass": ("T1190", "T1005"),
+    "authentication_integrity_bypass": ("T1190",),
     "arbitrary_javascript_execution": ("T1189", "T1539"),
     "secret_acquisition": ("T1552.001", "T1078"),
     "file_disclosure": ("T1005",),

@@ -9,6 +9,7 @@ sudo wraith-crawler --url https://authorized.example \
   --plugin seed_http --plugin html_discovery --plugin cookie_security \
   --plugin cms_detection --plugin directory_listing
 sudo wraith-crawler --url https://authorized.example --exclude-plugin katana
+sudo wraith-crawler --url https://authorized.example --profile active_safe --verbose
 sudo wraith-crawler doctor
 sudo wraith-crawler coverage
 sudo wraith-crawler report ASSESSMENT_ID --format both --output output
@@ -25,6 +26,8 @@ sudo chmod 0640 /absolute/path/to/targets.txt
 Target files ignore blank lines and lines beginning with `#`, canonicalize URLs, and deduplicate them. An explicit `http://` or `https://` URL scans only that URL. A bare `host[:port][/path]` entry is expanded into HTTPS and HTTP targets, in that order. For example, `ac5603.customervoice360.com:443` scans both `https://ac5603.customervoice360.com/` and `http://ac5603.customervoice360.com:443/`. Explicit unsupported schemes remain invalid. Batch scans honor target concurrency; one target exception is returned independently and does not stop other targets.
 
 `--plugin` may be repeated to select capabilities. `--exclude-plugin` may be repeated. `--profile`, `--llm`, `--llm-model`, `--environment`, `--output`, and `--verbose` control the assessment. `WRAITH_DATABASE_URL` is preferred over `--database-url` because command arguments may be visible to other local users.
+
+`--profile active_safe` inherits the deep assessment and enables five evidence-gated active validators. It must be selected explicitly and some validators require protected proof fixtures; see [Active-Safe Validation Profile](active-safe.md).
 
 Automatic `ssrf_validation` and `idor_validation` are included in standard/deep assessments but become applicable only when their protected callback or test-identity settings are present. Configure them through `/etc/wraith-crawler/runtime.env`, never CLI arguments; see [Automatic SSRF and IDOR Validation](active-validation.md).
 

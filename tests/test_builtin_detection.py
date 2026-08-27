@@ -201,4 +201,9 @@ def test_default_registry_exposes_cms_and_directory_plugins() -> None:
         "directory_listing",
         "ssrf_validation",
         "idor_validation",
+        "ssti_validation",
+        "crlf_validation",
+        "xxe_validation",
+        "traversal_canary_validation",
+        "jwt_validation",
     }.issubset(names)

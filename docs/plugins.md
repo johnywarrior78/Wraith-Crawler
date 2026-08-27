@@ -17,6 +17,11 @@ Focused detection plugins:
 | `secret_exposure` | Redacts every value. A complete private-key block, storage connection with account key, or URI containing explicit user/password material confirms public exposure without attempting authentication; other format matches remain suspected. |
 | `ssrf_validation` | Sends a unique public HTTPS callback URL through at most five SSRF candidates. It confirms only an exact token reported by the operator-controlled poll API. Callback/poll hosts must resolve exclusively to public addresses; no internal or metadata address is tested. |
 | `idor_validation` | Uses two distinct dedicated test identities and declared owned object IDs against at most three seed-origin candidates. It performs only read-only GETs and requires owner, cross-identity, other-owned-object, anonymous, and nonexistent-object controls before confirmation. |
+| `ssti_validation` | In `active_safe`, confirms only when two distinct harmless integer multiplications are evaluated through the same GET parameter. It never traverses template objects or invokes functions. |
+| `crlf_validation` | In `active_safe`, injects one unique inert response header with cache-busting and `no-store` controls. It performs no redirect, cookie, body, or cache-poisoning payload. |
+| `xxe_validation` | In `active_safe`, submits one operator-approved XML fixture and confirms only an exact public callback token. Local files, internal networks, entity expansion, and response extraction are prohibited. |
+| `traversal_canary_validation` | In `active_safe`, requests only an operator-created Wraith canary and requires baseline and nonexistent-file controls. It never chooses an operating-system or application file. |
+| `jwt_validation` | In `active_safe`, uses a dedicated signed JWT on an approved read-only HTTPS endpoint. It requires an invalid-signature `401/403` control before confirming acceptance of unchanged claims with `alg: none`. |
 
 The shared inventory is enriched by DNS and HTTP reconnaissance, HTML/forms, Katana, JavaScript, source maps, robots/sitemaps, OpenAPI/Swagger, and GraphQL. Parameter classification queues bounded XSS, SQL injection, SSRF, redirect, traversal/file, and IDOR/BOLA work without asserting exploitability from a parameter name alone.
 

@@ -842,6 +842,18 @@ class ScanEngine:
                 validation.idor_identity_a_object_id
                 and validation.idor_identity_b_object_id
             ),
+            "traversal_canary_configured": bool(
+                validation.traversal_canary_path and validation.traversal_canary_token
+            ),
+            "xxe_fixture_configured": bool(
+                validation.xxe_endpoint_url and validation.xxe_body_template
+            ),
+            "xxe_authentication_configured": bool(
+                validation.xxe_authorization or validation.xxe_cookie
+            ),
+            "jwt_fixture_configured": bool(
+                validation.jwt_read_only_url and validation.jwt_authorization
+            ),
         }
         return payload
 

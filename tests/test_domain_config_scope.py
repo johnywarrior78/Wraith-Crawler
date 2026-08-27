@@ -118,6 +118,14 @@ def test_active_validation_secrets_load_from_protected_environment(monkeypatch) 
     monkeypatch.setenv("WRAITH_IDOR_IDENTITY_B_COOKIE", "session=identity-b-secret")
     monkeypatch.setenv("WRAITH_IDOR_IDENTITY_A_OBJECT_ID", "owner-a")
     monkeypatch.setenv("WRAITH_IDOR_IDENTITY_B_OBJECT_ID", "owner-b")
+    monkeypatch.setenv("WRAITH_TRAVERSAL_CANARY_PATH", "../../wraith-canary.txt")
+    monkeypatch.setenv(
+        "WRAITH_TRAVERSAL_CANARY_TOKEN", "wraith-canary-environment-secret"
+    )
+    monkeypatch.setenv("WRAITH_JWT_READ_ONLY_URL", "https://example.com/api/me")
+    monkeypatch.setenv(
+        "WRAITH_JWT_AUTHORIZATION", "Bearer protected.header.signature"
+    )
 
     config = load_config()
 
@@ -131,6 +139,10 @@ def test_active_validation_secrets_load_from_protected_environment(monkeypatch) 
         "identity-a-secret"
     )
     assert "identity-a-secret" not in repr(config)
+    assert config.validation.traversal_canary_path is not None
+    assert config.validation.jwt_authorization is not None
+    assert "wraith-canary-environment-secret" not in repr(config)
+    assert "protected.header.signature" not in repr(config)
 
 
 def test_ssrf_callback_templates_require_credential_free_https() -> None:

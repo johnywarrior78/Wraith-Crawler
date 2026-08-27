@@ -305,7 +305,7 @@ write_runtime_secret() {
   local database_url preserved_validation=""
   if [[ -f "$CONFIG_DIR/runtime.env" ]]; then
     preserved_validation="$(
-      grep -E '^WRAITH_(SSRF|IDOR)_[A-Z0-9_]+=' "$CONFIG_DIR/runtime.env" || true
+      grep -E '^WRAITH_(SSRF|IDOR|TRAVERSAL|XXE|JWT)_[A-Z0-9_]+=' "$CONFIG_DIR/runtime.env" || true
     )"
   fi
   database_url="$(DB_HOST="$DB_HOST" DB_PORT="$DB_PORT" DB_NAME="$DB_NAME" DB_USER="$DB_USER" DB_PASSWORD="$DB_PASSWORD" "$PYTHON_BIN" - <<'PY'

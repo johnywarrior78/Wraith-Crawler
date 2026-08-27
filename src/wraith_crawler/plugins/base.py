@@ -71,6 +71,11 @@ class AssessmentPlugin(ABC):
         raise NotImplementedError
 
     def applicable(self, context: PluginContext) -> bool:
+        if (
+            context.config.profile is ScanProfile.ACTIVE_SAFE
+            and ScanProfile.ACTIVE_SAFE not in self.profiles
+        ):
+            return ScanProfile.DEEP in self.profiles
         return context.config.profile in self.profiles
 
     @staticmethod

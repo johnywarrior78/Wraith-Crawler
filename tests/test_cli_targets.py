@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from wraith_crawler.cli import load_targets
+from wraith_crawler.cli import load_targets, parser
 
 
 def test_bare_host_and_port_expand_to_https_and_http() -> None:
@@ -53,3 +53,10 @@ def test_target_file_permission_error_explains_launcher_account(monkeypatch) -> 
 
     with pytest.raises(PermissionError, match="system launcher runs as wraith-crawler"):
         load_targets(None, "/restricted/urls.txt")
+
+
+def test_cli_accepts_explicit_active_safe_profile() -> None:
+    args = parser().parse_args(
+        ["--url", "https://example.com", "--profile", "active_safe"]
+    )
+    assert args.profile == "active_safe"

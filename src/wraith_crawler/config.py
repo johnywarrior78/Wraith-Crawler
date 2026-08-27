@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from typing import Any, Literal, Self
 from urllib.parse import parse_qsl, urlsplit
+from xml.etree import ElementTree
 
 import yaml
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
@@ -90,6 +91,14 @@ class ActiveValidationConfig(BaseModel):
     idor_identity_b_cookie: SecretStr | None = None
     idor_identity_a_object_id: SecretStr | None = None
     idor_identity_b_object_id: SecretStr | None = None
+    traversal_canary_path: SecretStr | None = None
+    traversal_canary_token: SecretStr | None = None
+    xxe_endpoint_url: SecretStr | None = None
+    xxe_body_template: SecretStr | None = None
+    xxe_authorization: SecretStr | None = None
+    xxe_cookie: SecretStr | None = None
+    jwt_read_only_url: SecretStr | None = None
+    jwt_authorization: SecretStr | None = None
 
     @field_validator("ssrf_callback_url", "ssrf_poll_url")
     @classmethod
@@ -127,6 +136,9 @@ class ActiveValidationConfig(BaseModel):
         "idor_identity_a_cookie",
         "idor_identity_b_authorization",
         "idor_identity_b_cookie",
+        "xxe_authorization",
+        "xxe_cookie",
+        "jwt_authorization",
     )
     @classmethod
     def validate_header_secret(cls, value: SecretStr | None) -> SecretStr | None:
@@ -135,6 +147,83 @@ class ActiveValidationConfig(BaseModel):
         raw = value.get_secret_value()
         if not raw or len(raw) > 8192 or "\r" in raw or "\n" in raw:
             raise ValueError("validation header values must be nonempty single-line values")
+        return value
+
+    @field_validator("xxe_endpoint_url", "jwt_read_only_url")
+    @classmethod
+    def validate_active_https_url(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        raw = value.get_secret_value()
+        parts = urlsplit(raw)
+        if (
+            len(raw) > 2048
+            or "\r" in raw
+            or "\n" in raw
+            or parts.scheme != "https"
+            or not parts.hostname
+            or parts.username
+            or parts.password
+            or parts.fragment
+        ):
+            raise ValueError("active validation endpoints must be credential-free HTTPS URLs")
+        return value
+
+    @field_validator("xxe_body_template")
+    @classmethod
+    def validate_xxe_body_template(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        raw = value.get_secret_value()
+        if len(raw) > 65_536 or raw.count("{wraith_entity}") != 1:
+            raise ValueError(
+                "XXE body template must be at most 65536 characters and contain one "
+                "{wraith_entity} placeholder"
+            )
+        if re.search(r"(?i)<!\s*(?:DOCTYPE|ENTITY)|\b(?:SYSTEM|PUBLIC)\b", raw):
+            raise ValueError("XXE body template must not contain DTD or entity declarations")
+        document = re.sub(r"^\s*<\?xml[^?]*\?>", "", raw, count=1, flags=re.I)
+        if not re.match(r"^\s*<[A-Za-z_][A-Za-z0-9_.-]*(?:\s|>)", document):
+            raise ValueError("XXE body template must use a simple, non-namespaced root element")
+        try:
+            ElementTree.fromstring(  # noqa: S314 - bounded operator template, DTD forbidden
+                raw.replace("{wraith_entity}", "wraith-canary")
+            )
+        except ElementTree.ParseError as exc:
+            raise ValueError("XXE body template must be a complete XML document") from exc
+        return value
+
+    @field_validator("traversal_canary_path")
+    @classmethod
+    def validate_traversal_canary_path(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        raw = value.get_secret_value()
+        lowered = raw.lower()
+        forbidden = ("/etc/", "/proc/", "/sys/", "/dev/", ".ssh", "passwd", "shadow")
+        if (
+            not raw
+            or len(raw) > 512
+            or "wraith" not in lowered
+            or any(item in lowered for item in forbidden)
+            or any(ord(character) < 32 for character in raw)
+        ):
+            raise ValueError("traversal canary path must name a Wraith-specific safe fixture")
+        return value
+
+    @field_validator("traversal_canary_token")
+    @classmethod
+    def validate_traversal_canary_token(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        raw = value.get_secret_value()
+        if (
+            len(raw) < 16
+            or len(raw) > 256
+            or not raw.lower().startswith("wraith-canary-")
+            or any(ord(character) < 32 for character in raw)
+        ):
+            raise ValueError("traversal canary token must start with wraith-canary-")
         return value
 
     @field_validator("idor_identity_a_object_id", "idor_identity_b_object_id")
@@ -149,6 +238,11 @@ class ActiveValidationConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_separate_ssrf_endpoints(self) -> Self:
+        if self.traversal_canary_path and self.traversal_canary_token:
+            canary_path = self.traversal_canary_path.get_secret_value()
+            canary_token = self.traversal_canary_token.get_secret_value()
+            if canary_token in canary_path:
+                raise ValueError("traversal canary token must not appear in the canary path")
         if not self.ssrf_callback_url or not self.ssrf_poll_url:
             return self
 
@@ -236,6 +330,14 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         "WRAITH_IDOR_IDENTITY_B_COOKIE": "idor_identity_b_cookie",
         "WRAITH_IDOR_IDENTITY_A_OBJECT_ID": "idor_identity_a_object_id",
         "WRAITH_IDOR_IDENTITY_B_OBJECT_ID": "idor_identity_b_object_id",
+        "WRAITH_TRAVERSAL_CANARY_PATH": "traversal_canary_path",
+        "WRAITH_TRAVERSAL_CANARY_TOKEN": "traversal_canary_token",
+        "WRAITH_XXE_ENDPOINT_URL": "xxe_endpoint_url",
+        "WRAITH_XXE_BODY_TEMPLATE": "xxe_body_template",
+        "WRAITH_XXE_AUTHORIZATION": "xxe_authorization",
+        "WRAITH_XXE_COOKIE": "xxe_cookie",
+        "WRAITH_JWT_READ_ONLY_URL": "jwt_read_only_url",
+        "WRAITH_JWT_AUTHORIZATION": "jwt_authorization",
     }
     for environment_name, field_name in validation_environment.items():
         if value := os.getenv(environment_name):

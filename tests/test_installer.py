@@ -183,7 +183,7 @@ def test_database_reconfigure_preserves_active_validation_secrets() -> None:
     installer = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
     function = installer.split("write_runtime_secret() {", 1)[1].split("\n}", 1)[0]
     assert "preserved_validation" in function
-    assert "^WRAITH_(SSRF|IDOR)_[A-Z0-9_]+=" in function
+    assert "^WRAITH_(SSRF|IDOR|TRAVERSAL|XXE|JWT)_[A-Z0-9_]+=" in function
     assert "printf '%s\\n' \"$preserved_validation\"" in function
 
 

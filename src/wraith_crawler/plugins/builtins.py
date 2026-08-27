@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import html
 import json
@@ -77,6 +79,46 @@ def _url_with_query_value(url: str, parameter: str, value: str) -> str:
     query = dict(parse_qsl(parts.query, keep_blank_values=True))
     query[parameter] = value
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+
+
+def _bounded_query_candidates(
+    context: PluginContext, limit: int
+) -> list[tuple[str, str]]:
+    """Return stable, same-origin, read-only query candidates."""
+    candidates: list[tuple[str, str]] = []
+    for endpoint in context.inventory.endpoints.values():
+        if endpoint.method.upper() != "GET" or _origin(endpoint.url) != _origin(
+            context.target.url
+        ):
+            continue
+        candidates.extend(
+            (endpoint.url, parameter.name)
+            for parameter in endpoint.parameters
+            if parameter.location == "query"
+        )
+        candidates.extend(
+            (endpoint.url, name)
+            for name, _value in parse_qsl(urlsplit(endpoint.url).query, keep_blank_values=True)
+        )
+    candidates.extend(
+        (context.target.url, name)
+        for name, _value in parse_qsl(
+            urlsplit(context.target.url).query, keep_blank_values=True
+        )
+    )
+    return list(dict.fromkeys(candidates))[:limit]
+
+
+def _normalized_response_body(response: httpx.Response) -> str:
+    body = response.text[:200_000]
+    if "json" in response.headers.get("content-type", "").lower():
+        try:
+            return json.dumps(response.json(), sort_keys=True, separators=(",", ":"))[
+                :200_000
+            ]
+        except ValueError:
+            pass
+    return re.sub(r"\s+", " ", body).strip()
 
 
 def _parse_set_cookie_header(raw: str) -> list[tuple[str, dict[str, str | None]]]:
@@ -3032,6 +3074,882 @@ class IDORValidationPlugin(AssessmentPlugin):
         return re.sub(r"\s+", " ", body).strip()
 
 
+class SSTIValidationPlugin(AssessmentPlugin):
+    """Confirm template expression evaluation without escaping the template sandbox."""
+
+    name = "ssti_validation"
+    description = "Paired harmless arithmetic validation for server-side template injection"
+    requires = frozenset({"parameter_candidates"})
+    produces = frozenset({"ssti_validation"})
+    profiles = frozenset({ScanProfile.ACTIVE_SAFE})
+    owasp = ("A03:2021",)
+    cwe = ("CWE-1336",)
+    phase = PentestPhase.EXPLOITATION_VALIDATION
+    security_question = "Does a query parameter evaluate harmless server-side template arithmetic?"
+
+    SYNTAXES = (
+        ("double_curly", "{{{{{left}*{right}}}}}"),
+        ("dollar_curly", "${{{left}*{right}}}"),
+        ("erb_expression", "<%={left}*{right}%>"),
+        ("hash_curly", "#{{{left}*{right}}}"),
+    )
+
+    async def run(self, context: PluginContext) -> PluginResult:
+        candidates = _bounded_query_candidates(
+            context, min(context.config.rate.max_candidates, 3)
+        )
+        if not candidates:
+            return PluginResult(
+                plugin=self.name,
+                state=PluginState.NOT_APPLICABLE,
+                message="No same-origin GET query parameters were discovered",
+            )
+        findings: list[FindingCandidate] = []
+        attempted = 0
+        completed = 0
+        timeout = min(context.config.rate.request_timeout_seconds, 8)
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            headers={
+                "User-Agent": "Wraith-Crawler/0.1 authorized-security-assessment",
+                "Cache-Control": "no-store",
+                "Pragma": "no-cache",
+            },
+        ) as client:
+            for endpoint, parameter in candidates:
+                marker = f"wraith-ssti-{secrets.token_hex(8)}"
+                attempted += 1
+                try:
+                    baseline = await client.get(
+                        _url_with_query_value(endpoint, parameter, marker)
+                    )
+                except httpx.HTTPError:
+                    continue
+                completed += 1
+                baseline_body = _normalized_response_body(baseline)
+                for syntax_name, syntax in self.SYNTAXES:
+                    left_a = 211 + secrets.randbelow(500)
+                    right_a = 701 + secrets.randbelow(200)
+                    left_b = left_a + 17
+                    right_b = right_a + 19
+                    expected_a = str(left_a * right_a)
+                    expected_b = str(left_b * right_b)
+                    payload_a = syntax.format(left=left_a, right=right_a)
+                    payload_b = syntax.format(left=left_b, right=right_b)
+
+                    responses: list[httpx.Response] = []
+                    for payload in (payload_a, payload_b):
+                        attempted += 1
+                        try:
+                            response = await client.get(
+                                _url_with_query_value(endpoint, parameter, payload)
+                            )
+                        except httpx.HTTPError:
+                            break
+                        completed += 1
+                        responses.append(response)
+                    if len(responses) != 2:
+                        continue
+                    body_a = _normalized_response_body(responses[0])
+                    body_b = _normalized_response_body(responses[1])
+                    evaluated = (
+                        baseline.status_code in range(200, 300)
+                        and responses[0].status_code == baseline.status_code
+                        and responses[1].status_code == baseline.status_code
+                        and self._contains_number(body_a, expected_a)
+                        and self._contains_number(body_b, expected_b)
+                        and not self._contains_number(baseline_body, expected_a)
+                        and not self._contains_number(baseline_body, expected_b)
+                        and not self._contains_number(body_a, expected_b)
+                        and not self._contains_number(body_b, expected_a)
+                    )
+                    if not evaluated:
+                        continue
+                    findings.append(
+                        FindingCandidate(
+                            finding_type="server_side_template_injection",
+                            family="injection",
+                            title="Server-side template expression evaluation confirmed",
+                            description=(
+                                "Two distinct harmless arithmetic expressions were evaluated "
+                                "server-side through the same query parameter. No object access, "
+                                "file access, environment access, or command execution was attempted."
+                            ),
+                            asset=_origin(endpoint),
+                            affected_endpoints=[endpoint],
+                            method="GET",
+                            parameters=[parameter],
+                            severity=Severity.HIGH,
+                            confidence=Confidence.CONFIRMED,
+                            validation_status=ValidationStatus.CONFIRMED,
+                            evidence=[
+                                EvidenceRecord(
+                                    kind="paired_template_arithmetic",
+                                    summary=(
+                                        f"Two {syntax_name} expressions produced their exact "
+                                        "distinct arithmetic results"
+                                    ),
+                                    location=endpoint,
+                                    method="GET",
+                                    parameter=parameter,
+                                    status_code=responses[0].status_code,
+                                    matched_indicator="paired exact arithmetic outputs",
+                                    request={
+                                        "syntax_family": syntax_name,
+                                        "probe_class": "integer multiplication only",
+                                    },
+                                    response={
+                                        "baseline_status": baseline.status_code,
+                                        "first_status": responses[0].status_code,
+                                        "second_status": responses[1].status_code,
+                                        "first_output_fingerprint": hashlib.sha256(
+                                            expected_a.encode()
+                                        ).hexdigest(),
+                                        "second_output_fingerprint": hashlib.sha256(
+                                            expected_b.encode()
+                                        ).hexdigest(),
+                                    },
+                                )
+                            ],
+                            source_plugins=[self.name],
+                            cwe=["CWE-1336"],
+                            owasp=["A03:2021"],
+                            remediation=(
+                                "Never concatenate untrusted input into server-side templates; "
+                                "pass it only as data and use a restricted template environment."
+                            ),
+                            metadata={
+                                "validation_boundary": (
+                                    "Arithmetic evaluation only; code execution was not attempted"
+                                )
+                            },
+                        )
+                    )
+                    break
+        return self.success(
+            self.name,
+            capabilities_produced=set(self.produces),
+            findings=findings,
+            tests_attempted=attempted,
+            tests_completed=completed,
+            metrics={
+                "candidates": len(candidates),
+                "requests": attempted,
+                "failed_requests": attempted - completed,
+                "confirmed": len(findings),
+            },
+        )
+
+    @staticmethod
+    def _contains_number(body: str, value: str) -> bool:
+        return bool(re.search(rf"(?<![0-9]){re.escape(value)}(?![0-9])", body))
+
+
+class CRLFValidationPlugin(AssessmentPlugin):
+    """Confirm response-header injection using one inert, non-cacheable marker."""
+
+    name = "crlf_validation"
+    description = "Inert response-header validation for CRLF injection candidates"
+    requires = frozenset({"parameter_candidates"})
+    produces = frozenset({"crlf_validation"})
+    profiles = frozenset({ScanProfile.ACTIVE_SAFE})
+    owasp = ("A03:2021",)
+    cwe = ("CWE-113",)
+    phase = PentestPhase.EXPLOITATION_VALIDATION
+    security_question = "Can a query parameter inject an inert response header?"
+
+    async def run(self, context: PluginContext) -> PluginResult:
+        candidates = _bounded_query_candidates(
+            context, min(context.config.rate.max_candidates, 5)
+        )
+        if not candidates:
+            return PluginResult(
+                plugin=self.name,
+                state=PluginState.NOT_APPLICABLE,
+                message="No same-origin GET query parameters were discovered",
+            )
+        findings: list[FindingCandidate] = []
+        attempted = 0
+        completed = 0
+        timeout = min(context.config.rate.request_timeout_seconds, 8)
+        headers = {
+            "User-Agent": "Wraith-Crawler/0.1 authorized-security-assessment",
+            "Cache-Control": "no-store",
+            "Pragma": "no-cache",
+        }
+        async with httpx.AsyncClient(
+            timeout=timeout, follow_redirects=False, headers=headers
+        ) as client:
+            for endpoint, parameter in candidates:
+                token = f"wraith-{secrets.token_hex(12)}"
+                cache_bust = secrets.token_hex(8)
+                baseline_url = _url_with_query_value(endpoint, parameter, token)
+                baseline_url = _url_with_query_value(
+                    baseline_url, "_wraith_cache_bust", cache_bust
+                )
+                probe_url = _url_with_query_value(
+                    endpoint,
+                    parameter,
+                    f"wraith\r\nX-Wraith-Probe: {token}",
+                )
+                probe_url = _url_with_query_value(
+                    probe_url, "_wraith_cache_bust", f"{cache_bust}p"
+                )
+                responses: list[httpx.Response] = []
+                for url in (baseline_url, probe_url):
+                    attempted += 1
+                    try:
+                        response = await client.get(url)
+                    except httpx.HTTPError:
+                        break
+                    completed += 1
+                    responses.append(response)
+                if len(responses) != 2:
+                    continue
+                baseline_header = responses[0].headers.get("x-wraith-probe")
+                probe_header = responses[1].headers.get("x-wraith-probe")
+                if baseline_header is not None or not secrets.compare_digest(
+                    probe_header or "", token
+                ):
+                    continue
+                token_fingerprint = hashlib.sha256(token.encode()).hexdigest()
+                findings.append(
+                    FindingCandidate(
+                        finding_type="http_response_splitting",
+                        family="injection",
+                        title="CRLF response-header injection confirmed",
+                        description=(
+                            "A query value introduced an exact inert response header. Requests "
+                            "used unique cache-busting values and explicitly disabled caching; no "
+                            "cookie, redirect, response body, or executable content was injected."
+                        ),
+                        asset=_origin(endpoint),
+                        affected_endpoints=[endpoint],
+                        method="GET",
+                        parameters=[parameter],
+                        severity=Severity.HIGH,
+                        confidence=Confidence.CONFIRMED,
+                        validation_status=ValidationStatus.CONFIRMED,
+                        evidence=[
+                            EvidenceRecord(
+                                kind="inert_response_header_probe",
+                                summary=(
+                                    "Response contained the exact unique X-Wraith-Probe header "
+                                    "only for the CRLF request"
+                                ),
+                                location=endpoint,
+                                method="GET",
+                                parameter=parameter,
+                                status_code=responses[1].status_code,
+                                matched_indicator="exact inert response header",
+                                request={
+                                    "probe_class": "single inert header",
+                                    "cache_busting": True,
+                                    "token_fingerprint": token_fingerprint,
+                                },
+                                response={
+                                    "baseline_status": responses[0].status_code,
+                                    "probe_status": responses[1].status_code,
+                                    "header_present": True,
+                                },
+                                fingerprint=token_fingerprint,
+                            )
+                        ],
+                        source_plugins=[self.name],
+                        cwe=["CWE-113"],
+                        owasp=["A03:2021"],
+                        remediation=(
+                            "Reject carriage returns and line feeds in input used by response "
+                            "headers and use framework header APIs that prohibit control characters."
+                        ),
+                        metadata={
+                            "validation_boundary": (
+                                "One inert non-cacheable response header; no cache poisoning"
+                            )
+                        },
+                    )
+                )
+        return self.success(
+            self.name,
+            capabilities_produced=set(self.produces),
+            findings=findings,
+            tests_attempted=attempted,
+            tests_completed=completed,
+            metrics={
+                "candidates": len(candidates),
+                "requests": attempted,
+                "failed_requests": attempted - completed,
+                "confirmed": len(findings),
+            },
+        )
+
+
+class XXEValidationPlugin(AssessmentPlugin):
+    """Confirm external entity resolution through a public operator callback."""
+
+    name = "xxe_validation"
+    description = "Public callback validation for an operator-approved XML endpoint"
+    requires = frozenset({"http_metadata"})
+    produces = frozenset({"xxe_validation"})
+    profiles = frozenset({ScanProfile.ACTIVE_SAFE})
+    owasp = ("A03:2021",)
+    cwe = ("CWE-611",)
+    phase = PentestPhase.EXPLOITATION_VALIDATION
+    security_question = "Does an approved XML parser resolve one public external entity?"
+
+    async def run(self, context: PluginContext) -> PluginResult:
+        validation = context.config.validation
+        if not all(
+            (
+                validation.xxe_endpoint_url,
+                validation.xxe_body_template,
+                validation.ssrf_callback_url,
+                validation.ssrf_poll_url,
+            )
+        ):
+            return PluginResult(
+                plugin=self.name,
+                state=PluginState.NOT_APPLICABLE,
+                message=(
+                    "XXE validation requires an approved XML endpoint/body template and "
+                    "the public callback/poll templates"
+                ),
+            )
+        assert validation.xxe_endpoint_url is not None
+        assert validation.xxe_body_template is not None
+        assert validation.ssrf_callback_url is not None
+        assert validation.ssrf_poll_url is not None
+        endpoint = validation.xxe_endpoint_url.get_secret_value()
+        if (
+            _origin(endpoint) != _origin(context.target.url)
+            or not context.scope.check(endpoint).allowed
+        ):
+            return self.blocked(
+                self.name,
+                FailureReason.CONFIGURATION_ERROR,
+                "XXE endpoint must be on the exact seed origin and within path scope",
+            )
+        callback_template = validation.ssrf_callback_url.get_secret_value()
+        poll_template = validation.ssrf_poll_url.get_secret_value()
+        public_check_token = "wraith-public-destination-check"  # noqa: S105
+        if not await SSRFValidationPlugin._is_public_https_url(
+            callback_template.replace("{token}", public_check_token)
+        ) or not await SSRFValidationPlugin._is_public_https_url(
+            poll_template.replace("{token}", public_check_token)
+        ):
+            return self.blocked(
+                self.name,
+                FailureReason.CONFIGURATION_ERROR,
+                "XXE callback and poll hosts must resolve exclusively to public addresses",
+            )
+
+        token = secrets.token_urlsafe(18)
+        callback_url = callback_template.replace("{token}", token)
+        poll_url = poll_template.replace("{token}", token)
+        body = self._xml_body(
+            validation.xxe_body_template.get_secret_value(), callback_url
+        )
+        target_headers = {
+            "User-Agent": "Wraith-Crawler/0.1 authorized-security-assessment",
+            "Content-Type": "application/xml",
+            "Cache-Control": "no-store",
+        }
+        if validation.xxe_authorization:
+            target_headers["Authorization"] = (
+                validation.xxe_authorization.get_secret_value()
+            )
+        if validation.xxe_cookie:
+            target_headers["Cookie"] = validation.xxe_cookie.get_secret_value()
+        poll_headers = {
+            "User-Agent": "Wraith-Crawler/0.1 authorized-security-assessment"
+        }
+        if validation.ssrf_poll_authorization:
+            poll_headers["Authorization"] = (
+                validation.ssrf_poll_authorization.get_secret_value()
+            )
+
+        attempted = 1
+        completed = 0
+        target_status: int | None = None
+        observed_attempt: int | None = None
+        timeout = min(context.config.rate.request_timeout_seconds, 10)
+        async with (
+            httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=False,
+                headers=target_headers,
+            ) as target_client,
+            httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=False,
+                headers=poll_headers,
+            ) as poll_client,
+        ):
+            try:
+                response = await target_client.post(endpoint, content=body.encode())
+            except httpx.HTTPError:
+                response = None
+            if response is not None:
+                completed += 1
+                target_status = response.status_code
+            for poll_attempt in range(1, validation.ssrf_poll_attempts + 1):
+                if poll_attempt > 1 and validation.ssrf_poll_interval_seconds:
+                    await asyncio.sleep(validation.ssrf_poll_interval_seconds)
+                attempted += 1
+                try:
+                    poll_response = await poll_client.get(poll_url)
+                except httpx.HTTPError:
+                    continue
+                completed += 1
+                if poll_response.status_code != 200:
+                    continue
+                try:
+                    payload = poll_response.json()
+                except ValueError:
+                    continue
+                observed_token = payload.get("token") if isinstance(payload, dict) else None
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("observed") is True
+                    and isinstance(observed_token, str)
+                    and secrets.compare_digest(observed_token, token)
+                ):
+                    observed_attempt = poll_attempt
+                    break
+
+        findings: list[FindingCandidate] = []
+        if observed_attempt is not None:
+            token_fingerprint = hashlib.sha256(token.encode()).hexdigest()
+            findings.append(
+                FindingCandidate(
+                    finding_type="xml_external_entity",
+                    family="injection",
+                    title="XML external entity resolution confirmed",
+                    description=(
+                        "The approved XML endpoint resolved one external entity to the "
+                        "operator-controlled public callback. No local file, internal address, "
+                        "entity expansion, or response-data extraction was attempted."
+                    ),
+                    asset=_origin(endpoint),
+                    affected_endpoints=[endpoint],
+                    method="POST",
+                    severity=Severity.HIGH,
+                    confidence=Confidence.CONFIRMED,
+                    validation_status=ValidationStatus.CONFIRMED,
+                    evidence=[
+                        EvidenceRecord(
+                            kind="xxe_oast_callback",
+                            summary="Public callback reported the exact external-entity token",
+                            location=endpoint,
+                            method="POST",
+                            status_code=target_status,
+                            matched_indicator="exact out-of-band entity token",
+                            request={
+                                "content_type": "application/xml",
+                                "entity_scheme": "https",
+                                "token_fingerprint": token_fingerprint,
+                                "authentication_material_persisted": False,
+                            },
+                            response={
+                                "target_status": target_status,
+                                "callback_observed": True,
+                                "poll_attempt": observed_attempt,
+                            },
+                            fingerprint=token_fingerprint,
+                        )
+                    ],
+                    source_plugins=[self.name],
+                    cwe=["CWE-611"],
+                    owasp=["A03:2021"],
+                    remediation=(
+                        "Disable external entity and DTD processing, enable secure parser "
+                        "features, and reject unexpected XML content types."
+                    ),
+                    metadata={
+                        "validation_boundary": (
+                            "One public HTTPS entity; no local files, internal requests, or expansion"
+                        ),
+                        "sensitive_context": True,
+                    },
+                )
+            )
+        return self.success(
+            self.name,
+            capabilities_produced=set(self.produces),
+            findings=findings,
+            tests_attempted=attempted,
+            tests_completed=completed,
+            metrics={
+                "requests": attempted,
+                "failed_requests": attempted - completed,
+                "confirmed": len(findings),
+            },
+        )
+
+    @staticmethod
+    def _xml_body(template: str, callback_url: str) -> str:
+        document = re.sub(r"^\s*<\?xml[^?]*\?>", "", template, count=1, flags=re.I)
+        root = re.match(r"^\s*<([A-Za-z_][A-Za-z0-9_.-]*)(?:\s|>)", document)
+        if root is None:
+            raise ValueError("XXE template root element is unavailable")
+        callback = html.escape(callback_url, quote=True)
+        entity_document = document.replace("{wraith_entity}", "&wraith;")
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            f'<!DOCTYPE {root.group(1)} [<!ENTITY wraith SYSTEM "{callback}">]>'
+            f"{entity_document}"
+        )
+
+
+class TraversalCanaryValidationPlugin(AssessmentPlugin):
+    """Confirm traversal only against an operator-created benign canary file."""
+
+    name = "traversal_canary_validation"
+    description = "Exact-token path traversal validation using an operator canary"
+    requires = frozenset({"parameter_candidates"})
+    produces = frozenset({"traversal_canary_validation"})
+    profiles = frozenset({ScanProfile.ACTIVE_SAFE})
+    owasp = ("A01:2021", "A03:2021")
+    cwe = ("CWE-22",)
+    phase = PentestPhase.EXPLOITATION_VALIDATION
+    security_question = "Can a path parameter retrieve only the declared Wraith canary file?"
+
+    async def run(self, context: PluginContext) -> PluginResult:
+        validation = context.config.validation
+        if not validation.traversal_canary_path or not validation.traversal_canary_token:
+            return PluginResult(
+                plugin=self.name,
+                state=PluginState.NOT_APPLICABLE,
+                message=(
+                    "Traversal confirmation requires WRAITH_TRAVERSAL_CANARY_PATH and "
+                    "WRAITH_TRAVERSAL_CANARY_TOKEN"
+                ),
+            )
+        query_candidates = set(
+            _bounded_query_candidates(context, context.config.rate.max_candidates)
+        )
+        candidates = [
+            item
+            for item in dict.fromkeys(context.queues.path)
+            if item in query_candidates
+        ][: min(context.config.rate.max_candidates, 3)]
+        if not candidates:
+            return PluginResult(
+                plugin=self.name,
+                state=PluginState.NOT_APPLICABLE,
+                message="No same-origin GET file/path query candidates were discovered",
+            )
+        canary_path = validation.traversal_canary_path.get_secret_value()
+        canary_token = validation.traversal_canary_token.get_secret_value()
+        findings: list[FindingCandidate] = []
+        attempted = 0
+        completed = 0
+        timeout = min(context.config.rate.request_timeout_seconds, 8)
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            headers={
+                "User-Agent": "Wraith-Crawler/0.1 authorized-security-assessment",
+                "Cache-Control": "no-store",
+            },
+        ) as client:
+            for endpoint, parameter in candidates:
+                invalid_path = f"{canary_path}.missing-{secrets.token_hex(8)}"
+                urls = (
+                    endpoint,
+                    _url_with_query_value(endpoint, parameter, canary_path),
+                    _url_with_query_value(endpoint, parameter, invalid_path),
+                )
+                responses: list[httpx.Response] = []
+                for url in urls:
+                    attempted += 1
+                    try:
+                        response = await client.get(url)
+                    except httpx.HTTPError:
+                        break
+                    completed += 1
+                    responses.append(response)
+                if len(responses) != 3:
+                    continue
+                baseline, canary, invalid = responses
+                if (
+                    canary.status_code not in range(200, 300)
+                    or canary_token not in canary.text
+                    or canary_token in baseline.text
+                    or canary_token in invalid.text
+                ):
+                    continue
+                token_fingerprint = hashlib.sha256(canary_token.encode()).hexdigest()
+                findings.append(
+                    FindingCandidate(
+                        finding_type="path_traversal",
+                        family="injection",
+                        title="Path traversal confirmed with operator canary",
+                        description=(
+                            "The file/path parameter returned the exact token from an "
+                            "operator-created Wraith canary while baseline and nonexistent-file "
+                            "controls did not. No system or application file was requested."
+                        ),
+                        asset=_origin(endpoint),
+                        affected_endpoints=[endpoint],
+                        method="GET",
+                        parameters=[parameter],
+                        severity=Severity.HIGH,
+                        confidence=Confidence.CONFIRMED,
+                        validation_status=ValidationStatus.CONFIRMED,
+                        evidence=[
+                            EvidenceRecord(
+                                kind="traversal_canary_token",
+                                summary="Response contained the exact operator canary token",
+                                location=endpoint,
+                                method="GET",
+                                parameter=parameter,
+                                status_code=canary.status_code,
+                                matched_indicator="exact Wraith canary token",
+                                request={
+                                    "canary_path_fingerprint": hashlib.sha256(
+                                        canary_path.encode()
+                                    ).hexdigest(),
+                                    "canary_token_fingerprint": token_fingerprint,
+                                },
+                                response={
+                                    "baseline_status": baseline.status_code,
+                                    "canary_status": canary.status_code,
+                                    "nonexistent_status": invalid.status_code,
+                                    "canary_token_present": True,
+                                },
+                                fingerprint=token_fingerprint,
+                                sensitive=True,
+                            )
+                        ],
+                        source_plugins=[self.name],
+                        cwe=["CWE-22"],
+                        owasp=["A01:2021", "A03:2021"],
+                        remediation=(
+                            "Map opaque identifiers to server-side files, canonicalize paths, "
+                            "and enforce that resolved paths remain inside an allowlisted root."
+                        ),
+                        metadata={
+                            "validation_boundary": (
+                                "Operator-created canary only; no sensitive file retrieval"
+                            ),
+                            "sensitive_context": True,
+                        },
+                    )
+                )
+        return self.success(
+            self.name,
+            capabilities_produced=set(self.produces),
+            findings=findings,
+            tests_attempted=attempted,
+            tests_completed=completed,
+            metrics={
+                "candidates": len(candidates),
+                "requests": attempted,
+                "failed_requests": attempted - completed,
+                "confirmed": len(findings),
+            },
+        )
+
+
+class JWTValidationPlugin(AssessmentPlugin):
+    """Test unsigned JWT rejection using a dedicated token and read-only endpoint."""
+
+    name = "jwt_validation"
+    description = "Controlled unsigned-JWT validation against an approved read-only endpoint"
+    requires = frozenset({"http_metadata"})
+    produces = frozenset({"jwt_validation"})
+    profiles = frozenset({ScanProfile.ACTIVE_SAFE})
+    owasp = ("A07:2021",)
+    cwe = ("CWE-347",)
+    phase = PentestPhase.EXPLOITATION_VALIDATION
+    security_question = "Does a protected read-only endpoint accept an unsigned JWT?"
+
+    async def run(self, context: PluginContext) -> PluginResult:
+        validation = context.config.validation
+        if not validation.jwt_read_only_url or not validation.jwt_authorization:
+            return PluginResult(
+                plugin=self.name,
+                state=PluginState.NOT_APPLICABLE,
+                message=(
+                    "JWT validation requires WRAITH_JWT_READ_ONLY_URL and "
+                    "WRAITH_JWT_AUTHORIZATION"
+                ),
+            )
+        endpoint = validation.jwt_read_only_url.get_secret_value()
+        if (
+            _origin(endpoint) != _origin(context.target.url)
+            or not context.scope.check(endpoint).allowed
+        ):
+            return self.blocked(
+                self.name,
+                FailureReason.CONFIGURATION_ERROR,
+                "JWT read-only endpoint must be on the exact seed origin and within path scope",
+            )
+        parsed = self._jwt_variants(validation.jwt_authorization.get_secret_value())
+        if parsed is None:
+            return self.blocked(
+                self.name,
+                FailureReason.CONFIGURATION_ERROR,
+                "JWT authorization must be a signed Bearer token with a JSON header",
+            )
+        original_token, invalid_token, unsigned_token, original_algorithm = parsed
+        attempted = 0
+        completed = 0
+        responses: list[httpx.Response] = []
+        timeout = min(context.config.rate.request_timeout_seconds, 8)
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            headers={
+                "User-Agent": "Wraith-Crawler/0.1 authorized-security-assessment",
+                "Cache-Control": "no-store",
+            },
+        ) as client:
+            for token in (original_token, invalid_token, unsigned_token):
+                attempted += 1
+                try:
+                    response = await client.get(
+                        endpoint, headers={"Authorization": f"Bearer {token}"}
+                    )
+                except httpx.HTTPError:
+                    break
+                completed += 1
+                responses.append(response)
+        findings: list[FindingCandidate] = []
+        if len(responses) == 3:
+            baseline, invalid, unsigned = responses
+            baseline_body = _normalized_response_body(baseline)
+            invalid_body = _normalized_response_body(invalid)
+            unsigned_body = _normalized_response_body(unsigned)
+            invalid_similarity = SequenceMatcher(None, baseline_body, invalid_body).ratio()
+            unsigned_similarity = SequenceMatcher(None, baseline_body, unsigned_body).ratio()
+            invalid_denied = invalid.status_code in {401, 403}
+            unsigned_accepted = (
+                baseline.status_code in range(200, 300)
+                and unsigned.status_code == baseline.status_code
+                and len(baseline_body) >= 8
+                and unsigned_similarity >= 0.98
+            )
+            if invalid_denied and unsigned_accepted:
+                findings.append(
+                    FindingCandidate(
+                        finding_type="jwt_unsigned_token_accepted",
+                        family="authentication",
+                        title="Protected endpoint accepts an unsigned JWT",
+                        description=(
+                            "A protected read-only endpoint rejected a token with an invalid "
+                            "signature but accepted the same dedicated test-account claims when "
+                            "the JWT algorithm was changed to none and the signature removed."
+                        ),
+                        asset=_origin(endpoint),
+                        affected_endpoints=[endpoint],
+                        method="GET",
+                        severity=Severity.HIGH,
+                        confidence=Confidence.CONFIRMED,
+                        validation_status=ValidationStatus.CONFIRMED,
+                        evidence=[
+                            EvidenceRecord(
+                                kind="unsigned_jwt_differential",
+                                summary=(
+                                    "Unsigned token matched the valid-token response while the "
+                                    "invalid-signature control received HTTP 401/403"
+                                ),
+                                location=endpoint,
+                                method="GET",
+                                status_code=unsigned.status_code,
+                                matched_indicator="alg none token accepted",
+                                request={
+                                    "original_algorithm": original_algorithm,
+                                    "claims_modified": False,
+                                    "authentication_material_persisted": False,
+                                },
+                                response={
+                                    "valid_status": baseline.status_code,
+                                    "invalid_signature_status": invalid.status_code,
+                                    "unsigned_status": unsigned.status_code,
+                                    "valid_unsigned_similarity": round(
+                                        unsigned_similarity, 4
+                                    ),
+                                    "valid_invalid_similarity": round(
+                                        invalid_similarity, 4
+                                    ),
+                                },
+                                sensitive=True,
+                            )
+                        ],
+                        source_plugins=[self.name],
+                        cwe=["CWE-347"],
+                        owasp=["A07:2021"],
+                        remediation=(
+                            "Pin an approved JWT algorithm server-side, reject none, verify every "
+                            "signature before using claims, and constrain key selection metadata."
+                        ),
+                        metadata={
+                            "validation_boundary": (
+                                "Dedicated account and read-only GET; claims were not modified"
+                            ),
+                            "sensitive_context": True,
+                        },
+                    )
+                )
+        return self.success(
+            self.name,
+            capabilities_produced=set(self.produces),
+            findings=findings,
+            tests_attempted=attempted,
+            tests_completed=completed,
+            metrics={
+                "requests": attempted,
+                "failed_requests": attempted - completed,
+                "confirmed": len(findings),
+            },
+        )
+
+    @classmethod
+    def _jwt_variants(
+        cls, authorization: str
+    ) -> tuple[str, str, str, str] | None:
+        match = re.fullmatch(r"(?i)Bearer\s+([^\s]+)", authorization)
+        if not match:
+            return None
+        token = match.group(1)
+        parts = token.split(".")
+        if len(parts) != 3 or not all(parts):
+            return None
+        try:
+            header_payload = cls._decode_segment(parts[0])
+            header = json.loads(header_payload)
+        except (binascii.Error, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+            return None
+        if not isinstance(header, dict):
+            return None
+        algorithm = str(header.get("alg") or "")
+        if not algorithm or algorithm.lower() == "none":
+            return None
+        unsigned_header = dict(header)
+        unsigned_header["alg"] = "none"
+        for key in ("jku", "jwk", "kid", "x5u", "x5c"):
+            unsigned_header.pop(key, None)
+        encoded_header = cls._encode_segment(
+            json.dumps(unsigned_header, sort_keys=True, separators=(",", ":")).encode()
+        )
+        replacement = "A" if parts[2][0] != "A" else "B"
+        invalid = f"{parts[0]}.{parts[1]}.{replacement}{parts[2][1:]}"
+        unsigned = f"{encoded_header}.{parts[1]}."
+        return token, invalid, unsigned, algorithm
+
+    @staticmethod
+    def _decode_segment(value: str) -> bytes:
+        padding = "=" * (-len(value) % 4)
+        return base64.urlsafe_b64decode(f"{value}{padding}")
+
+    @staticmethod
+    def _encode_segment(value: bytes) -> str:
+        return base64.urlsafe_b64encode(value).decode().rstrip("=")
+
+
 class ReflectionAnalysisPlugin(AssessmentPlugin):
     name = "reflection_analysis"
     description = "Deterministic reflection and inert HTML-injection validation"
@@ -4857,6 +5775,11 @@ BUILTIN_PLUGINS = (
     SQLInjectionValidationPlugin,
     SSRFValidationPlugin,
     IDORValidationPlugin,
+    SSTIValidationPlugin,
+    CRLFValidationPlugin,
+    XXEValidationPlugin,
+    TraversalCanaryValidationPlugin,
+    JWTValidationPlugin,
     ReflectionAnalysisPlugin,
     RedirectTraversalAnalysisPlugin,
 )

@@ -56,6 +56,36 @@ MAPPINGS: dict[str, KnowledgeMapping] = {
 
 
 ATTACKER_OUTCOMES: dict[str, tuple[str, str, str, tuple[str, ...]]] = {
+    "server_side_template_injection": (
+        "server_template_evaluation",
+        "Attacker-controlled input is evaluated by the server-side template engine.",
+        "Further unsafe template capabilities could expose application data or execution paths.",
+        ("template_context_review", "sandbox_boundary_review"),
+    ),
+    "http_response_splitting": (
+        "response_header_injection",
+        "Attacker-controlled input can cross an HTTP response-header boundary.",
+        "Depending on downstream caches and browsers, this may enable response manipulation or session risk.",
+        ("cache_boundary_review", "redirect_and_cookie_review"),
+    ),
+    "xml_external_entity": (
+        "external_entity_resolution",
+        "The server-side XML parser resolves an attacker-selected external entity.",
+        "Broader parser permissions could expose files, internal services, or application data.",
+        ("parser_permission_review", "egress_boundary_review"),
+    ),
+    "path_traversal": (
+        "file_access_boundary_bypass",
+        "A file/path input crossed the intended application path boundary to retrieve a canary.",
+        "Broader readable paths could expose application or operating-system data.",
+        ("readable_path_review", "sensitive_file_exposure"),
+    ),
+    "jwt_unsigned_token_accepted": (
+        "authentication_integrity_bypass",
+        "The authentication boundary accepted claims without a cryptographic signature.",
+        "An attacker may be able to forge application identity or authorization claims.",
+        ("claim_authorization_review", "account_access"),
+    ),
     "sql_injection": (
         "sql_query_manipulation",
         "Database confidentiality or integrity loss and possible application compromise.",

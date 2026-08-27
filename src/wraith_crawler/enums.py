@@ -119,4 +119,5 @@ class ScanProfile(StrEnum):
     QUICK = "quick"
     STANDARD = "standard"
     DEEP = "deep"
+    ACTIVE_SAFE = "active_safe"
     DISCOVERY_ONLY = "discovery_only"
