@@ -15,9 +15,14 @@ sudo wraith-crawler report ASSESSMENT_ID --format both --output output
 ```
 
 These examples use the installed `/usr/local/bin/wraith-crawler` launcher. In an editable development virtualenv, invoke `wraith-crawler` directly without `sudo`.
-Use an absolute path for target files; the service account must be able to read the file.
+Use an absolute path for target files; the service account must be able to read the file. The managed launcher runs scans as `wraith-crawler`, so a private target file can be shared without making it world-readable:
 
-Target files ignore blank lines and lines beginning with `#`, canonicalize URLs, and deduplicate them. Only absolute `http://` and `https://` URLs are accepted. Batch scans honor target concurrency; one target exception is returned independently and does not stop other targets.
+```bash
+sudo chgrp wraith-crawler /absolute/path/to/targets.txt
+sudo chmod 0640 /absolute/path/to/targets.txt
+```
+
+Target files ignore blank lines and lines beginning with `#`, canonicalize URLs, and deduplicate them. An explicit `http://` or `https://` URL scans only that URL. A bare `host[:port][/path]` entry is expanded into HTTPS and HTTP targets, in that order. For example, `ac5603.customervoice360.com:443` scans both `https://ac5603.customervoice360.com/` and `http://ac5603.customervoice360.com:443/`. Explicit unsupported schemes remain invalid. Batch scans honor target concurrency; one target exception is returned independently and does not stop other targets.
 
 `--plugin` may be repeated to select capabilities. `--exclude-plugin` may be repeated. `--profile`, `--llm`, `--llm-model`, `--environment`, `--output`, and `--verbose` control the assessment. `WRAITH_DATABASE_URL` is preferred over `--database-url` because command arguments may be visible to other local users.
 

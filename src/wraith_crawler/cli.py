@@ -30,8 +30,13 @@ from .services.auth import AuthService
 
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="wraith-crawler", description="Evidence-first external web security assessment")
-    root.add_argument("-u", "--url", action="append", help="Authorized target URL; may be repeated")
-    root.add_argument("-f", "--file", help="File containing authorized target URLs")
+    root.add_argument(
+        "-u",
+        "--url",
+        action="append",
+        help="Authorized target URL or bare host[:port]; may be repeated",
+    )
+    root.add_argument("-f", "--file", help="File containing authorized URLs or bare hosts")
     root.add_argument("--config", help="YAML configuration file")
     root.add_argument("--database-url", help="Explicit SQLAlchemy database URL (prefer an environment secret)")
     root.add_argument("--plugin", action="append", help="Run only the named plugin; may be repeated")
@@ -84,17 +89,28 @@ def build_config(args: argparse.Namespace) -> AppConfig:
 def load_targets(urls: list[str] | None, file_path: str | None) -> list[TargetInput]:
     raw = list(urls or [])
     if file_path:
-        for line in Path(file_path).read_text(encoding="utf-8").splitlines():
+        path = Path(file_path)
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except PermissionError as exc:
+            raise PermissionError(
+                f"target file {path} is not readable by the account running Wraith Crawler; "
+                "the system launcher runs as wraith-crawler"
+            ) from exc
+        for line in lines:
             value = line.strip()
             if value and not value.startswith("#"):
                 raw.append(value)
     targets: list[TargetInput] = []
     seen: set[str] = set()
     for value in raw:
-        target = TargetInput(url=value)
-        if target.url not in seen:
-            seen.add(target.url)
-            targets.append(target)
+        value = value.strip()
+        candidates = (value,) if "://" in value else (f"https://{value}", f"http://{value}")
+        for candidate in candidates:
+            target = TargetInput(url=candidate)
+            if target.url not in seen:
+                seen.add(target.url)
+                targets.append(target)
     return targets
 
 

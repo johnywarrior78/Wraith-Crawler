@@ -9,6 +9,7 @@ Run `sudo wraith-crawler doctor` first. It distinguishes database, migration, re
 
 Common cases:
 
+- target file returns `PermissionError: [Errno 13]`: the managed launcher runs as `wraith-crawler`. Grant that group read access with `sudo chgrp wraith-crawler /absolute/path/to/targets.txt` and `sudo chmod 0640 /absolute/path/to/targets.txt`; every parent directory must also allow traversal by that account.
 - “wrong httpx binary”: Python HTTPX and ProjectDiscovery HTTPX share a command name. Current installations isolate the scanner at `/usr/local/lib/wraith-crawler/bin/httpx` and configure that absolute path. Rerun the current installer; it builds the scanner in a temporary directory, validates its identity, and installs it without touching Python's `/usr/local/bin/httpx` command.
 - Katana or Nuclei reports `permission denied` below `/root/.config`: an older launcher preserved root's home while dropping privileges. Current launchers use `/var/lib/wraith-crawler` for `HOME` and XDG state, create the directories with service-account ownership, and update Nuclei templates as that account. Rerun **Repair**.
 - Doctor says the private HTTPX binary is wrong even though `httpx -version` reports `Current Version`: an older identity parser expected the literal word `projectdiscovery`. Current validation recognizes ProjectDiscovery's documented version output while continuing to reject Python HTTPX.

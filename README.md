@@ -87,7 +87,7 @@ sudo wraith-crawler doctor --json
 sudo wraith-crawler report ASSESSMENT_ID --format both --output output
 ```
 
-Target files accept one absolute `http://` or `https://` URL per line, ignore blank lines and comments, canonicalize URLs, and deduplicate entries. Use an absolute file path readable by the service account.
+Target files accept one target per line. Explicit `http://` or `https://` URLs scan only that scheme; bare `host[:port][/path]` entries expand to HTTPS and HTTP targets, in that order. Blank lines and comments are ignored, and targets are canonicalized and deduplicated. Use an absolute file path readable by the service account.
 
 Read the complete [CLI reference](docs/cli.md), [plugin contracts](docs/plugins.md), [automatic SSRF/IDOR validation guide](docs/active-validation.md), and [security model](docs/security-model.md) before operating the scanner.
 
