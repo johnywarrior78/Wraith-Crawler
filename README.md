@@ -139,3 +139,5 @@ Before submitting changes, read [CONTRIBUTING.md](CONTRIBUTING.md) and the [deve
 ## License
 
 Licensed under the Apache License 2.0. See [LICENSE](LICENSE).
+
+kantar
