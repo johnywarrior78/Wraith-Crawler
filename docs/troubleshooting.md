@@ -2,12 +2,67 @@
 
 Run `sudo wraith-crawler doctor` first. It distinguishes database, migration, reporting-view, Metabase, binary identity, optional-tool, and version failures.
 
+## Installation stops before Metabase is created
+
+The following symptoms together mean that installation stopped before the Metabase setup stage:
+
+- doctor reports `FAILED metabase ConnectError: [Errno 111] Connection refused`;
+- `docker logs wraith-metabase` reports `No such container`; and
+- `/etc/wraith-crawler/metabase.env` does not exist.
+
+In this situation, Docker and Metabase logs cannot identify the original failure because the container has not been created. Review the first installer error instead. One known cause is loss of DNS or Internet access while pip installs the application. Output such as the following is a network-resolution failure, not an unavailable Python package:
+
+```text
+NameResolutionError: Failed to resolve 'pypi.org'
+Temporary failure in name resolution
+ERROR: No matching distribution found for hatchling>=1.25
+```
+
+Check routing, DNS, and PyPI access before rerunning the installer:
+
+```bash
+ip route
+cat /etc/resolv.conf
+getent hosts pypi.org
+getent hosts github.com
+getent hosts registry-1.docker.io
+curl -I --connect-timeout 15 https://pypi.org/simple/hatchling/
+```
+
+On systems managed by NetworkManager, inspect the active connection and supplied resolvers with:
+
+```bash
+nmcli -t -f NAME,DEVICE connection show --active
+nmcli device show | grep -E 'GENERAL.DEVICE|IP4.DNS|IP6.DNS'
+```
+
+Restore the appropriate DNS service for the environment, then confirm that both `getent hosts pypi.org` and the PyPI `curl` request succeed. Public resolvers may be suitable for a standalone lab, while managed networks may require their internal DNS or HTTPS proxy.
+
+Rerun the installer while preserving its output:
+
+```bash
+sudo ./install.sh 2>&1 | tee wraith-install.log
+```
+
+If the existing-installation menu appears while `metabase.env` is still absent, choose **Reconfigure Database**. Do not choose **Repair** in this state: Repair deliberately requires the existing Metabase secret file and cannot reconstruct credentials that were never created. Reconfiguration preserves existing roles, databases, and application users while completing the interrupted setup with the database credentials supplied at the prompts.
+
+After installation completes, verify the expected artifacts and health endpoint:
+
+```bash
+sudo test -f /etc/wraith-crawler/metabase.env && echo 'Metabase environment exists'
+sudo docker ps -a --filter name=wraith-metabase
+curl -fsS http://127.0.0.1:3000/api/health
+sudo wraith-crawler doctor
+```
+
+The health response should be `{"status":"ok"}`. Never publish `/etc/wraith-crawler/runtime.env`, `/etc/wraith-crawler/metabase.env`, database passwords, or `bash -x` installer output; they can contain credentials. A normal installer log masks interactive password entry and is the appropriate diagnostic artifact.
+
+## Common installation and runtime cases
+
 - “wraith-crawler: command not found”: first check the spelling (`wraith`, not `wriath`). Rerun the current `sudo ./install.sh` and choose **Repair**. It installs the managed launcher at `/usr/local/bin/wraith-crawler` and a `/usr/bin/wraith-crawler` command link for Kali environments whose `sudo` PATH omits `/usr/local/bin`. Confirm with `command -v wraith-crawler`; use `sudo wraith-crawler --help` because runtime credentials are deliberately protected.
 - “No module named pip” under `/opt/wraith-crawler/.venv`: that path came from an older interrupted installer. The current installer uses system Python directly. Confirm `python3.12 -m pip --version`, then rerun `sudo WRAITH_PYTHON_EXECUTABLE="$(command -v python3.12)" ./install.sh`. The stale `.venv` is ignored.
 - “uninstall-no-record-file” for Starlette or another Kali/Debian module: pip attempted to remove a distribution-owned package. Current direct-system installation uses `--ignore-installed` with `--break-system-packages`, placing a coherent application dependency set in `/usr/local` without deleting files managed by APT. It then restores the ProjectDiscovery HTTPX scanner if Python's unrelated `httpx` console script replaced it.
 - Installer exits during pip and `/usr/local/bin/wraith-crawler` starts with Python instead of `#!/usr/bin/env bash`: the source tree predates the guarded pip installation. Current installers restore the managed launcher even when pip fails. Transfer the complete current source tree, verify that `install.sh` contains `pip_status=$?`, and rerun while capturing the full output.
-
-Common cases:
 
 - target file returns `PermissionError: [Errno 13]`: the managed launcher runs as `wraith-crawler`. Grant that group read access with `sudo chgrp wraith-crawler /absolute/path/to/targets.txt` and `sudo chmod 0640 /absolute/path/to/targets.txt`; every parent directory must also allow traversal by that account.
 - “wrong httpx binary”: Python HTTPX and ProjectDiscovery HTTPX share a command name. Current installations isolate the scanner at `/usr/local/lib/wraith-crawler/bin/httpx` and configure that absolute path. Rerun the current installer; it builds the scanner in a temporary directory, validates its identity, and installs it without touching Python's `/usr/local/bin/httpx` command.
