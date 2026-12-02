@@ -19,6 +19,7 @@ It is designed for repeatable assessment workflows where scope, evidence, scanne
 - PostgreSQL persistence with Alembic migrations and stable read-only reporting views.
 - PDF and Excel reports, REST API, and nine provisioned Metabase dashboards.
 - Optional local LLM enrichment that cannot replace deterministic evidence or alter authoritative security facts.
+- Optional, explicit handoff of a completed assessment to a separately deployed ARTEX task, with exact-host scope, target gates, and no stored ARTEX credential.
 
 ## Supported production systems
 
@@ -31,7 +32,8 @@ The installer provisions:
 - the `wraith-crawler` command in `/usr/bin` and `/usr/local/bin`;
 - PostgreSQL roles, database migrations, and reporting views;
 - external security tools and service-owned scanner state;
-- the loopback-only API service and Metabase deployment.
+- the loopback-only API service and Metabase deployment;
+- a durable PostgreSQL campaign queue with bounded, restartable workers.
 
 ## Installation
 
@@ -71,6 +73,20 @@ Additional examples:
 # Scan several authorized targets from an absolute-path input file.
 sudo wraith-crawler --file /absolute/path/to/targets.txt --profile standard
 
+# Queue a large discovery campaign without retaining every target in memory.
+sudo wraith-crawler --file /absolute/path/to/targets.txt \
+  --profile discovery_only --enqueue --campaign-name "Authorized inventory"
+
+# Inspect campaign progress and individual jobs.
+sudo wraith-crawler campaign list
+sudo wraith-crawler campaign status CAMPAIGN_ID
+sudo wraith-crawler campaign jobs CAMPAIGN_ID --limit 100
+
+# After reviewing one completed assessment, explicitly promote it to ARTEX.
+sudo wraith-crawler artex check
+sudo wraith-crawler artex promote ASSESSMENT_ID
+sudo wraith-crawler artex status ASSESSMENT_ID
+
 # Select or exclude individual plugins.
 sudo wraith-crawler --url https://authorized.example \
   --plugin seed_http --plugin tls
@@ -91,6 +107,10 @@ sudo wraith-crawler report ASSESSMENT_ID --format both --output output
 
 Target files accept one target per line. Explicit `http://` or `https://` URLs scan only that scheme; bare `host[:port][/path]` entries expand to HTTPS and HTTP targets, in that order. Blank lines and comments are ignored, and targets are canonicalized and deduplicated. Use an absolute file path readable by the service account.
 
+Use `--enqueue` for large inventories. Targets are streamed into PostgreSQL in bounded chunks and processed by independent systemd workers, so the CLI and API do not hold the campaign in memory. The default installation starts two workers; add workers only after sizing host memory, PostgreSQL connections, and authorized target traffic. See the [CLI reference](docs/cli.md).
+
+ARTEX is not the large-inventory scheduler and is not bundled into Wraith. Wraith workers perform bounded reconnaissance and assessment at scale; an operator may then promote selected completed or partial assessments to a separately installed ARTEX instance. Every promoted task is exact-host scoped, created with ARTEX's target gate enabled, and excludes destructive or denial-of-service objectives. See [ARTEX handoff](docs/artex.md).
+
 Read the complete [CLI reference](docs/cli.md), [plugin contracts](docs/plugins.md), [automatic SSRF/IDOR validation guide](docs/active-validation.md), and [security model](docs/security-model.md) before operating the scanner.
 
 ## Services and outputs
@@ -101,6 +121,7 @@ Default production endpoints bind only to loopback:
 | --- | --- | --- |
 | Wraith Crawler API | `http://127.0.0.1:8080` | Authenticated application and assessment API |
 | Metabase | `http://127.0.0.1:3000` | Provisioned reporting dashboards |
+| ARTEX (optional, separate install) | `http://127.0.0.1:8787` | Human-gated validation of selected Wraith assessments |
 
 Place a maintained reverse proxy with TLS and appropriate access controls in front of either endpoint before remote exposure.
 

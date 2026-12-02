@@ -7,6 +7,7 @@ from wraith_crawler.cli import build_config, main, parser
 from wraith_crawler.config import (
     ActiveValidationConfig,
     AppConfig,
+    ArtexConfig,
     DatabaseConfig,
     ToolConfig,
     load_config,
@@ -101,6 +102,13 @@ def test_finding_fingerprint_is_deterministic() -> None:
 def test_configuration_rejects_unknown_environment() -> None:
     with pytest.raises(ValueError):
         AppConfig(environment="unknown")
+
+
+def test_artex_password_transport_requires_https_off_loopback() -> None:
+    assert ArtexConfig(url="http://127.0.0.1:8787").url == "http://127.0.0.1:8787"
+    with pytest.raises(ValueError, match="HTTPS"):
+        ArtexConfig(url="http://artex.example:8787")
+    assert ArtexConfig(url="https://artex.example/").url == "https://artex.example"
 
 
 def test_nuclei_target_mode_is_bounded_to_supported_choices() -> None:

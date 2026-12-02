@@ -120,6 +120,10 @@ class ExternalToolPlugin(AssessmentPlugin):
             process.kill()
             stdout, stderr = await process.communicate()
             return process.returncode or -1, stdout, stderr, True
+        except asyncio.CancelledError:
+            process.kill()
+            await process.communicate()
+            raise
 
     @staticmethod
     def parse_jsonl(payload: bytes) -> tuple[list[dict[str, Any]], int]:

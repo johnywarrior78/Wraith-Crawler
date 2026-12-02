@@ -183,7 +183,7 @@ def test_database_reconfigure_preserves_active_validation_secrets() -> None:
     installer = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
     function = installer.split("write_runtime_secret() {", 1)[1].split("\n}", 1)[0]
     assert "preserved_validation" in function
-    assert "^WRAITH_(SSRF|IDOR|TRAVERSAL|XXE|JWT)_[A-Z0-9_]+=" in function
+    assert "^WRAITH_(SSRF|IDOR|TRAVERSAL|XXE|JWT|ARTEX)_[A-Z0-9_]+=" in function
     assert "printf '%s\\n' \"$preserved_validation\"" in function
 
 
@@ -193,6 +193,19 @@ def test_upgrade_doctor_runs_with_service_account_home() -> None:
         'run_as_application "$PYTHON_BIN" -m wraith_crawler.cli '
         '--config "$CONFIG_DIR/config.yaml" doctor'
     ) in upgrade
+
+
+def test_installer_enables_bounded_campaign_workers() -> None:
+    root = Path(__file__).resolve().parents[1]
+    installer = (root / "install.sh").read_text()
+    service = (root / "deploy" / "wraith-crawler-worker@.service").read_text()
+    assert "wraith-crawler-worker@.service" in installer
+    assert ".queue.worker_count" in installer
+    assert 'worker_units+=("wraith-crawler-worker@$worker")' in installer
+    assert "wraith-crawler worker --worker-id %H-%i" in service
+    assert "/usr/bin/false" not in service
+    assert "MemoryMax=" in service
+    assert "TasksMax=" in service
 
 
 def test_installer_restores_launcher_when_pip_fails() -> None:

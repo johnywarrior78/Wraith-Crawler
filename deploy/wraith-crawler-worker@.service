@@ -1,10 +1,10 @@
 [Unit]
-Description=Wraith Crawler on-demand worker template
+Description=Wraith Crawler campaign worker %i
 After=network-online.target postgresql.service
 Wants=network-online.target
 
 [Service]
-Type=oneshot
+Type=simple
 User=wraith-crawler
 Group=wraith-crawler
 WorkingDirectory=/opt/wraith-crawler
@@ -13,9 +13,26 @@ Environment=HOME=/var/lib/wraith-crawler
 Environment=XDG_CONFIG_HOME=/var/lib/wraith-crawler/.config
 Environment=XDG_CACHE_HOME=/var/lib/wraith-crawler/.cache
 Environment=XDG_DATA_HOME=/var/lib/wraith-crawler/.local/share
-ExecStart=/usr/bin/false
+ExecStart=/usr/local/bin/wraith-crawler worker --worker-id %H-%i
+Restart=always
+RestartSec=3s
+KillMode=control-group
+TimeoutStopSec=30s
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/wraith-crawler /var/log/wraith-crawler /opt/wraith-crawler/output
+UMask=0027
+
+# Keep one scanner failure from exhausting the entire host. Override these in
+# /etc/systemd/system/wraith-crawler-worker@.service.d/resources.conf when the
+# host has been sized and load-tested for higher limits.
+MemoryHigh=1G
+MemoryMax=1536M
+CPUQuota=150%
+TasksMax=256
+OOMPolicy=stop
+
+[Install]
+WantedBy=multi-user.target

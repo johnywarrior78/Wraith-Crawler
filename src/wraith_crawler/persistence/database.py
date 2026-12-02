@@ -10,10 +10,22 @@ from .models import Base
 
 
 class Database:
-    def __init__(self, url: str, *, echo: bool = False) -> None:
+    def __init__(
+        self,
+        url: str,
+        *,
+        echo: bool = False,
+        pool_size: int | None = None,
+        pool_timeout: int | None = None,
+    ) -> None:
         kwargs: dict[str, object] = {"pool_pre_ping": True, "echo": echo}
         if url.startswith("sqlite"):
             kwargs["connect_args"] = {"check_same_thread": False}
+        else:
+            if pool_size is not None:
+                kwargs["pool_size"] = pool_size
+            if pool_timeout is not None:
+                kwargs["pool_timeout"] = pool_timeout
         self.engine: Engine = create_engine(url, **kwargs)
         if url.startswith("sqlite"):
             event.listen(self.engine, "connect", self._enable_sqlite_foreign_keys)

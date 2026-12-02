@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Literal, Self
 from urllib.parse import parse_qsl, urlsplit
@@ -51,6 +52,23 @@ class RateConfig(BaseModel):
     max_candidates: int = 250
 
 
+class QueueConfig(BaseModel):
+    worker_count: int = Field(default=2, ge=1, le=64)
+    worker_plugin_concurrency: int = Field(default=2, ge=1, le=8)
+    inline_target_limit: int = Field(default=100, ge=1, le=10_000)
+    poll_seconds: float = Field(default=2.0, ge=0.1, le=60.0)
+    lease_seconds: int = Field(default=900, ge=60, le=86_400)
+    heartbeat_seconds: int = Field(default=30, ge=5, le=3_600)
+    max_attempts: int = Field(default=3, ge=1, le=10)
+    ingestion_chunk_size: int = Field(default=500, ge=10, le=5_000)
+
+    @model_validator(mode="after")
+    def validate_lease_window(self) -> Self:
+        if self.heartbeat_seconds * 2 >= self.lease_seconds:
+            raise ValueError("queue lease_seconds must exceed twice heartbeat_seconds")
+        return self
+
+
 class ToolConfig(BaseModel):
     httpx: str = "httpx"
     katana: str = "katana"
@@ -75,6 +93,49 @@ class MetabaseConfig(BaseModel):
     enabled: bool = True
     url: str = "http://127.0.0.1:3000"
     health_timeout_seconds: float = 10.0
+
+
+class ArtexConfig(BaseModel):
+    """Optional handoff to a separately deployed ARTEX instance."""
+
+    enabled: bool = False
+    url: str = "http://127.0.0.1:8787"
+    username: str = "ARTEX"
+    password: SecretStr | None = None
+    timeout_seconds: float = Field(default=20.0, ge=1.0, le=120.0)
+    task_timeout_seconds: int = Field(default=3600, ge=300, le=86_400)
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        value = value.rstrip("/")
+        parts = urlsplit(value)
+        if (
+            parts.scheme not in {"http", "https"}
+            or not parts.hostname
+            or parts.username
+            or parts.password
+            or parts.query
+            or parts.fragment
+            or parts.path not in {"", "/"}
+        ):
+            raise ValueError("ARTEX URL must be an absolute origin without credentials or a path")
+        if parts.scheme == "http":
+            host = parts.hostname.lower()
+            try:
+                loopback = ip_address(host).is_loopback
+            except ValueError:
+                loopback = host == "localhost"
+            if not loopback:
+                raise ValueError("ARTEX must use HTTPS unless it is bound to a loopback address")
+        return value
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str) -> str:
+        if value != "ARTEX":
+            raise ValueError("the current ARTEX API username is ARTEX")
+        return value
 
 
 class ActiveValidationConfig(BaseModel):
@@ -270,9 +331,11 @@ class AppConfig(BaseModel):
     environment: str = "production"
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     rate: RateConfig = Field(default_factory=RateConfig)
+    queue: QueueConfig = Field(default_factory=QueueConfig)
     tools: ToolConfig = Field(default_factory=ToolConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     metabase: MetabaseConfig = Field(default_factory=MetabaseConfig)
+    artex: ArtexConfig = Field(default_factory=ArtexConfig)
     validation: ActiveValidationConfig = Field(default_factory=ActiveValidationConfig)
     profile: ScanProfile = ScanProfile.STANDARD
     log_level: str = "INFO"
@@ -320,6 +383,15 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         env_overlay["log_level"] = log_level
     if metabase_url := os.getenv("WRAITH_METABASE_URL"):
         env_overlay.setdefault("metabase", {})["url"] = metabase_url
+    artex_environment = {
+        "WRAITH_ARTEX_ENABLED": "enabled",
+        "WRAITH_ARTEX_URL": "url",
+        "WRAITH_ARTEX_USERNAME": "username",
+        "WRAITH_ARTEX_PASSWORD": "password",
+    }
+    for environment_name, field_name in artex_environment.items():
+        if value := os.getenv(environment_name):
+            env_overlay.setdefault("artex", {})[field_name] = value
     validation_environment = {
         "WRAITH_SSRF_CALLBACK_URL": "ssrf_callback_url",
         "WRAITH_SSRF_POLL_URL": "ssrf_poll_url",

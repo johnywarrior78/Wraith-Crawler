@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from .attack_paths import AttackPathEngine, PathFinding
 from .config import AppConfig
@@ -71,8 +72,11 @@ class ScanEngine:
         exclude_plugins: list[str] | None = None,
         requested_by_id: str | None = None,
         scratch_dir: Path | None = None,
+        prepared_assessment: tuple[str, str] | None = None,
     ) -> str:
-        application_id, assessment_id = self._create_assessment(target, requested_by_id)
+        application_id, assessment_id = prepared_assessment or self.prepare_assessment(
+            target, requested_by_id
+        )
         inventory = SharedInventory()
         context = PluginContext(
             assessment_id=assessment_id,
@@ -131,7 +135,10 @@ class ScanEngine:
         results = await asyncio.gather(*(one(target) for target in targets))
         return dict(results)
 
-    def _create_assessment(self, target: TargetInput, requested_by_id: str | None) -> tuple[str, str]:
+    def prepare_assessment(
+        self, target: TargetInput, requested_by_id: str | None = None
+    ) -> tuple[str, str]:
+        """Create the durable assessment before a worker begins expensive tool execution."""
         parts = urlsplit(target.url)
         port = parts.port
         default = (parts.scheme == "http" and port in {None, 80}) or (
@@ -149,8 +156,19 @@ class ScanEngine:
                     normalized_origin=origin,
                     scope=target.model_dump(mode="json", exclude={"url"}),
                 )
-                session.add(application)
-                session.flush()
+                try:
+                    with session.begin_nested():
+                        session.add(application)
+                        session.flush()
+                except IntegrityError:
+                    # Two workers may discover the same origin concurrently.
+                    # The savepoint preserves the outer transaction while the
+                    # losing worker reuses the already committed application.
+                    application = session.scalar(
+                        select(Application).where(Application.normalized_origin == origin)
+                    )
+                    if not application:
+                        raise
             assessment = Assessment(
                 application_id=application.id,
                 requested_by_id=requested_by_id,
@@ -821,6 +839,15 @@ class ScanEngine:
         database = payload.get("database", {})
         database.pop("password", None)
         database.pop("url", None)
+        artex = self.config.artex
+        payload["artex"] = {
+            "enabled": artex.enabled,
+            "url": artex.url,
+            "username": artex.username,
+            "password_configured": bool(artex.password),
+            "timeout_seconds": artex.timeout_seconds,
+            "task_timeout_seconds": artex.task_timeout_seconds,
+        }
         validation = self.config.validation
         payload["validation"] = {
             "ssrf_callback_configured": bool(validation.ssrf_callback_url),

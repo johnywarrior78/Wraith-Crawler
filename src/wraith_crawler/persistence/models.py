@@ -124,6 +124,82 @@ class Assessment(Base):
     )
 
 
+class ScanCampaign(Base, TimestampMixin):
+    __tablename__ = "scan_campaigns"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    name: Mapped[str | None] = mapped_column(String(255))
+    requested_by_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True
+    )
+    status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False, index=True)
+    profile: Mapped[str] = mapped_column(String(32), default="standard", nullable=False)
+    include_plugins: Mapped[list[str]] = mapped_column(JSON_VALUE, default=list, nullable=False)
+    exclude_plugins: Mapped[list[str]] = mapped_column(JSON_VALUE, default=list, nullable=False)
+    total_jobs: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    queued_jobs: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    running_jobs: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    completed_jobs: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_jobs: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index("ix_scan_campaign_status_created", "status", "created_at"),
+    )
+
+
+class ScanJob(Base, TimestampMixin):
+    __tablename__ = "scan_jobs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    campaign_id: Mapped[str] = mapped_column(
+        ForeignKey("scan_campaigns.id", ondelete="CASCADE"), index=True
+    )
+    assessment_id: Mapped[str | None] = mapped_column(
+        ForeignKey("assessments.id", ondelete="SET NULL"), index=True
+    )
+    target_url: Mapped[str] = mapped_column(Text, nullable=False)
+    target: Mapped[dict[str, Any]] = mapped_column(JSON_VALUE, default=dict, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False, index=True)
+    priority: Mapped[int] = mapped_column(Integer, default=0, nullable=False, index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, nullable=False, index=True
+    )
+    lease_owner: Mapped[str | None] = mapped_column(String(255), index=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "target_url", name="uq_scan_job_campaign_target"),
+        Index("ix_scan_job_claim", "status", "available_at", "priority", "created_at"),
+        Index("ix_scan_job_campaign_status", "campaign_id", "status"),
+    )
+
+
+class ArtexTask(Base, TimestampMixin):
+    __tablename__ = "artex_tasks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    assessment_id: Mapped[str] = mapped_column(
+        ForeignKey("assessments.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    external_task_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    artex_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    objective: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="created", nullable=False, index=True)
+    finding_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    last_error: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (Index("ix_artex_task_status_updated", "status", "updated_at"),)
+
+
 class Asset(Base, TimestampMixin):
     __tablename__ = "assets"
 

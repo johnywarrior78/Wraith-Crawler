@@ -305,7 +305,7 @@ write_runtime_secret() {
   local database_url preserved_validation=""
   if [[ -f "$CONFIG_DIR/runtime.env" ]]; then
     preserved_validation="$(
-      grep -E '^WRAITH_(SSRF|IDOR|TRAVERSAL|XXE|JWT)_[A-Z0-9_]+=' "$CONFIG_DIR/runtime.env" || true
+      grep -E '^WRAITH_(SSRF|IDOR|TRAVERSAL|XXE|JWT|ARTEX)_[A-Z0-9_]+=' "$CONFIG_DIR/runtime.env" || true
     )"
   fi
   database_url="$(DB_HOST="$DB_HOST" DB_PORT="$DB_PORT" DB_NAME="$DB_NAME" DB_USER="$DB_USER" DB_PASSWORD="$DB_PASSWORD" "$PYTHON_BIN" - <<'PY'
@@ -486,10 +486,20 @@ repair_existing() {
 }
 
 install_services() {
+  local worker_count worker
+  local -a worker_units=()
   install -m 0644 "$SOURCE_DIR/deploy/wraith-crawler-api.service" /etc/systemd/system/wraith-crawler-api.service
-  install -m 0644 "$SOURCE_DIR/deploy/wraith-crawler-worker.service" /etc/systemd/system/wraith-crawler-worker.service
+  install -m 0644 "$SOURCE_DIR/deploy/wraith-crawler-worker@.service" /etc/systemd/system/wraith-crawler-worker@.service
   systemctl daemon-reload
   systemctl enable --now wraith-crawler-api
+  worker_count="$(
+    run_as_application "$PYTHON_BIN" -c \
+      "from wraith_crawler.config import load_config; print(load_config('$CONFIG_DIR/config.yaml').queue.worker_count)"
+  )"
+  for ((worker = 1; worker <= worker_count; worker++)); do
+    worker_units+=("wraith-crawler-worker@$worker")
+  done
+  systemctl enable --now "${worker_units[@]}"
 }
 
 main() {
@@ -520,7 +530,7 @@ main() {
   run_as_application "$PYTHON_BIN" -m wraith_crawler.cli --config "$CONFIG_DIR/config.yaml" doctor
   unset DB_PASSWORD
   printf '\nWraith Crawler installed.\nAPI: http://127.0.0.1:8080\nMetabase: http://127.0.0.1:3000\n'
-  printf 'Commands: systemctl status wraith-crawler-api | sudo wraith-crawler doctor | %s/backup.sh\n' "$INSTALL_DIR"
+  printf 'Commands: systemctl status wraith-crawler-api wraith-crawler-worker@1 wraith-crawler-worker@2 | sudo wraith-crawler doctor | %s/backup.sh\n' "$INSTALL_DIR"
   printf 'Metabase credentials are stored root-readable in %s/metabase.env. Reverse-proxy TLS before remote exposure.\n' "$CONFIG_DIR"
 }
 

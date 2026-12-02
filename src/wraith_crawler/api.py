@@ -11,11 +11,13 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import __version__
+from .artex import ArtexError, ArtexService
+from .campaigns import CampaignQueue
 from .config import AppConfig, load_config
 from .coverage import coverage_matrix
 from .domain import TargetInput
 from .engine import ScanEngine
-from .enums import RoleName
+from .enums import RoleName, ScanProfile
 from .mitre import attack_catalog
 from .persistence.database import Database
 from .persistence.models import (
@@ -66,6 +68,8 @@ class ScanRequest(TargetInput):
 
 class BatchScanRequest(BaseModel):
     targets: list[TargetInput]
+    name: str | None = None
+    profile: ScanProfile | None = None
     plugins: list[str] | None = None
     exclude_plugins: list[str] = Field(default_factory=list)
 
@@ -81,10 +85,20 @@ class ReportRequest(BaseModel):
     output_directory: str | None = None
 
 
+class ArtexPromoteRequest(BaseModel):
+    objective: str | None = Field(default=None, max_length=4_000)
+
+
 def create_app(config: AppConfig | None = None, database: Database | None = None) -> FastAPI:
     config = config or load_config()
-    database = database or Database(config.database.sqlalchemy_url())
+    database = database or Database(
+        config.database.sqlalchemy_url(),
+        pool_size=config.database.pool_size,
+        pool_timeout=config.database.pool_timeout,
+    )
     engine = ScanEngine(database, config)
+    campaign_queue = CampaignQueue(database)
+    artex_service = ArtexService(database, config)
     auth = AuthService(config.session_ttl_minutes)
     app = FastAPI(
         title="Wraith Crawler API",
@@ -102,6 +116,8 @@ def create_app(config: AppConfig | None = None, database: Database | None = None
     app.state.database = database
     app.state.config = config
     app.state.engine = engine
+    app.state.campaign_queue = campaign_queue
+    app.state.artex_service = artex_service
     app.state.auth = auth
 
     def db_session() -> Generator[Session, None, None]:
@@ -270,18 +286,66 @@ def create_app(config: AppConfig | None = None, database: Database | None = None
         )
         return {"assessment_id": assessment_id}
 
-    @app.post("/api/v1/scans/batch", status_code=201)
+    @app.post("/api/v1/scans/batch", status_code=202)
     async def create_batch_scan(
         payload: BatchScanRequest,
         user: Annotated[User, Depends(roles(RoleName.ADMIN, RoleName.ANALYST))],
     ) -> dict[str, Any]:
-        results = await engine.scan_batch(
+        try:
+            engine.registry.select(payload.plugins, payload.exclude_plugins)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        campaign_id = campaign_queue.create_campaign(
             payload.targets,
+            name=payload.name,
+            profile=payload.profile or config.profile,
             include_plugins=payload.plugins,
             exclude_plugins=payload.exclude_plugins,
             requested_by_id=user.id,
+            max_attempts=config.queue.max_attempts,
+            chunk_size=config.queue.ingestion_chunk_size,
         )
-        return {url: str(result) for url, result in results.items()}
+        campaign = campaign_queue.campaign(campaign_id)
+        return campaign or {"id": campaign_id, "status": "queued"}
+
+    @app.get("/api/v1/campaigns")
+    def campaigns(
+        _user: Annotated[User, Depends(current_user)],
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> list[dict[str, Any]]:
+        return campaign_queue.campaigns(limit=limit)
+
+    @app.get("/api/v1/campaigns/{campaign_id}")
+    def campaign_detail(
+        campaign_id: str,
+        _user: Annotated[User, Depends(current_user)],
+    ) -> dict[str, Any]:
+        campaign = campaign_queue.campaign(campaign_id)
+        if campaign is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "campaign not found")
+        return campaign
+
+    @app.get("/api/v1/campaigns/{campaign_id}/jobs")
+    def campaign_jobs(
+        campaign_id: str,
+        _user: Annotated[User, Depends(current_user)],
+        limit: int = Query(default=100, ge=1, le=1000),
+        offset: int = Query(default=0, ge=0),
+    ) -> list[dict[str, Any]]:
+        if campaign_queue.campaign(campaign_id) is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "campaign not found")
+        return campaign_queue.jobs(campaign_id, limit=limit, offset=offset)
+
+    @app.post("/api/v1/campaigns/{campaign_id}/retry", status_code=202)
+    def retry_campaign(
+        campaign_id: str,
+        _user: Annotated[User, Depends(roles(RoleName.ADMIN, RoleName.ANALYST))],
+    ) -> dict[str, Any]:
+        try:
+            requeued = campaign_queue.retry_failed(campaign_id)
+        except LookupError as exc:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+        return {"campaign_id": campaign_id, "requeued_jobs": requeued}
 
     @app.get("/api/v1/assessments")
     def assessments(
@@ -476,6 +540,36 @@ def create_app(config: AppConfig | None = None, database: Database | None = None
     @app.get("/api/v1/mitre-attack")
     def mitre_attack(_user: Annotated[User, Depends(current_user)]) -> list[dict[str, object]]:
         return attack_catalog()
+
+    @app.get("/api/v1/artex/tasks")
+    def artex_tasks(
+        _user: Annotated[User, Depends(current_user)],
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> list[dict[str, Any]]:
+        return artex_service.tasks(limit)
+
+    @app.post("/api/v1/assessments/{assessment_id}/artex", status_code=201)
+    async def promote_to_artex(
+        assessment_id: str,
+        _user: Annotated[User, Depends(roles(RoleName.ADMIN, RoleName.ANALYST))],
+        payload: ArtexPromoteRequest | None = None,
+    ) -> dict[str, Any]:
+        try:
+            return await artex_service.promote(
+                assessment_id, payload.objective if payload else None
+            )
+        except ArtexError as exc:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+
+    @app.post("/api/v1/assessments/{assessment_id}/artex/sync")
+    async def sync_artex(
+        assessment_id: str,
+        _user: Annotated[User, Depends(roles(RoleName.ADMIN, RoleName.ANALYST))],
+    ) -> dict[str, Any]:
+        try:
+            return await artex_service.sync(assessment_id)
+        except ArtexError as exc:
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
 
     @app.post("/api/v1/assessments/{assessment_id}/reports", status_code=201)
     def create_report(

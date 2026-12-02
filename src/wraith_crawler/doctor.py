@@ -25,7 +25,17 @@ class HealthCheck:
 
 
 class Doctor:
-    CORE_TABLES = {"users", "applications", "assessments", "findings", "plugin_executions", "attack_paths"}
+    CORE_TABLES = {
+        "users",
+        "applications",
+        "assessments",
+        "findings",
+        "plugin_executions",
+        "attack_paths",
+        "scan_campaigns",
+        "scan_jobs",
+        "artex_tasks",
+    }
     TOOLS = {
         "httpx": True,
         "katana": False,

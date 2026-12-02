@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,8 @@ from alembic.config import Config as AlembicConfig
 from pydantic import SecretStr
 
 from .api import create_app
+from .artex import ArtexError, ArtexService
+from .campaigns import CampaignQueue, CampaignWorker
 from .config import AppConfig, load_config
 from .coverage import coverage_matrix
 from .doctor import Doctor
@@ -47,6 +50,12 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--environment", choices=["production", "staging", "development", "test"])
     root.add_argument("--output", default="output", help="Report output directory")
     root.add_argument("--verbose", action="store_true")
+    root.add_argument(
+        "--enqueue",
+        action="store_true",
+        help="Create a durable campaign instead of scanning all targets in this process",
+    )
+    root.add_argument("--campaign-name", help="Optional label for an enqueued campaign")
     sub = root.add_subparsers(dest="command")
     doctor = sub.add_parser("doctor", help="Validate database, migrations, views, tools, and Metabase")
     doctor.add_argument("--json", action="store_true")
@@ -69,6 +78,31 @@ def parser() -> argparse.ArgumentParser:
     )
     sub.add_parser("coverage", help="Print the machine-readable OWASP coverage matrix")
     sub.add_parser("migrate", help="Run Alembic migrations")
+    worker = sub.add_parser("worker", help="Process durable campaign jobs")
+    worker.add_argument("--worker-id")
+    worker.add_argument("--once", action="store_true", help="Claim at most one available job")
+    worker.add_argument("--max-jobs", type=int, help="Exit after processing this many jobs")
+    campaign = sub.add_parser("campaign", help="Inspect and retry durable campaigns")
+    campaign_sub = campaign.add_subparsers(dest="campaign_command", required=True)
+    campaign_list = campaign_sub.add_parser("list")
+    campaign_list.add_argument("--limit", type=int, default=100)
+    campaign_status = campaign_sub.add_parser("status")
+    campaign_status.add_argument("campaign_id")
+    campaign_jobs = campaign_sub.add_parser("jobs")
+    campaign_jobs.add_argument("campaign_id")
+    campaign_jobs.add_argument("--limit", type=int, default=100)
+    campaign_jobs.add_argument("--offset", type=int, default=0)
+    campaign_retry = campaign_sub.add_parser("retry")
+    campaign_retry.add_argument("campaign_id")
+    artex = sub.add_parser("artex", help="Promote completed Wraith assessments to ARTEX")
+    artex_sub = artex.add_subparsers(dest="artex_command", required=True)
+    artex_sub.add_parser("check", help="Check ARTEX health and authentication")
+    artex_sub.add_parser("list", help="List local ARTEX handoff records")
+    artex_promote = artex_sub.add_parser("promote", help="Create a scoped ARTEX task")
+    artex_promote.add_argument("assessment_id")
+    artex_promote.add_argument("--objective")
+    artex_status = artex_sub.add_parser("status", help="Synchronize task status and findings")
+    artex_status.add_argument("assessment_id")
     return root
 
 
@@ -101,17 +135,42 @@ def load_targets(urls: list[str] | None, file_path: str | None) -> list[TargetIn
             value = line.strip()
             if value and not value.startswith("#"):
                 raw.append(value)
-    targets: list[TargetInput] = []
+    return list(_normalize_targets(raw))
+
+
+def iter_targets(urls: list[str] | None, file_path: str | None) -> Iterator[TargetInput]:
+    """Stream target input so large campaigns do not live in process memory."""
+
+    def values() -> Iterator[str]:
+        yield from urls or []
+        if not file_path:
+            return
+        path = Path(file_path)
+        try:
+            with path.open(encoding="utf-8") as handle:
+                for line in handle:
+                    value = line.strip()
+                    if value and not value.startswith("#"):
+                        yield value
+        except PermissionError as exc:
+            raise PermissionError(
+                f"target file {path} is not readable by the account running Wraith Crawler; "
+                "the system launcher runs as wraith-crawler"
+            ) from exc
+
+    yield from _normalize_targets(values())
+
+
+def _normalize_targets(values: Iterable[str]) -> Iterator[TargetInput]:
     seen: set[str] = set()
-    for value in raw:
+    for value in values:
         value = value.strip()
         candidates = (value,) if "://" in value else (f"https://{value}", f"http://{value}")
         for candidate in candidates:
             target = TargetInput(url=candidate)
             if target.url not in seen:
                 seen.add(target.url)
-                targets.append(target)
-    return targets
+                yield target
 
 
 def run_migrations(database_url: str) -> None:
@@ -155,7 +214,11 @@ def main(argv: list[str] | None = None) -> int:
         run_migrations(database_url)
         print("Migrations completed")
         return 0
-    database = Database(database_url)
+    database = Database(
+        database_url,
+        pool_size=config.database.pool_size,
+        pool_timeout=config.database.pool_timeout,
+    )
     if args.command == "doctor":
         checks = Doctor(database, config).run()
         if args.json:
@@ -174,14 +237,51 @@ def main(argv: list[str] | None = None) -> int:
         app = create_app(config, database)
         uvicorn.run(app, host=args.host, port=args.port)
         return 0
+    if args.command == "worker":
+        if args.max_jobs is not None and args.max_jobs < 1:
+            parser().error("--max-jobs must be greater than zero")
+        worker = CampaignWorker(database, config, worker_id=args.worker_id)
+        asyncio.run(worker.run(once=args.once, max_jobs=args.max_jobs))
+        return 0
+    if args.command == "campaign":
+        return _campaign_command(args, database)
+    if args.command == "artex":
+        return _artex_command(args, database, config)
 
+    if not args.url and not args.file:
+        parser().error("provide --url or --file, or use a subcommand")
+    if args.enqueue:
+        try:
+            ScanEngine(database, config).registry.select(args.plugin, args.exclude_plugin)
+            campaign_id = CampaignQueue(database).create_campaign(
+                iter_targets(args.url, args.file),
+                profile=config.profile,
+                include_plugins=args.plugin,
+                exclude_plugins=args.exclude_plugin,
+                name=args.campaign_name,
+                max_attempts=config.queue.max_attempts,
+                chunk_size=config.queue.ingestion_chunk_size,
+            )
+        except (ValueError, OSError) as exc:
+            print(f"Target input error: {exc}", file=sys.stderr)
+            return 2
+        campaign = CampaignQueue(database).campaign(campaign_id)
+        print(
+            f"QUEUED campaign {campaign_id}: {campaign['total_jobs'] if campaign else 0} target jobs"
+        )
+        return 0
     try:
         targets = load_targets(args.url, args.file)
     except (ValueError, OSError) as exc:
         print(f"Target input error: {exc}", file=sys.stderr)
         return 2
-    if not targets:
-        parser().error("provide --url or --file, or use a subcommand")
+    if len(targets) > config.queue.inline_target_limit:
+        print(
+            f"Target input expands to {len(targets)} scans, exceeding the safe inline limit "
+            f"of {config.queue.inline_target_limit}. Rerun with --enqueue.",
+            file=sys.stderr,
+        )
+        return 2
     engine = ScanEngine(database, config)
     results = asyncio.run(
         engine.scan_batch(
@@ -198,6 +298,61 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"COMPLETED {target}: assessment {result}")
     return 1 if failures == len(results) else 0
+
+
+def _campaign_command(args: argparse.Namespace, database: Database) -> int:
+    queue = CampaignQueue(database)
+    if args.campaign_command == "list":
+        print(json.dumps(queue.campaigns(limit=max(1, min(args.limit, 1000))), indent=2))
+        return 0
+    if args.campaign_command == "status":
+        campaign = queue.campaign(args.campaign_id)
+        if campaign is None:
+            print(f"Campaign not found: {args.campaign_id}", file=sys.stderr)
+            return 1
+        print(json.dumps(campaign, indent=2))
+        return 0
+    if args.campaign_command == "jobs":
+        print(
+            json.dumps(
+                queue.jobs(
+                    args.campaign_id,
+                    limit=max(1, min(args.limit, 1000)),
+                    offset=max(0, args.offset),
+                ),
+                indent=2,
+            )
+        )
+        return 0
+    if args.campaign_command == "retry":
+        try:
+            count = queue.retry_failed(args.campaign_id)
+        except LookupError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(f"Requeued {count} failed job(s) in campaign {args.campaign_id}")
+        return 0
+    return 2
+
+
+def _artex_command(args: argparse.Namespace, database: Database, config: AppConfig) -> int:
+    service = ArtexService(database, config)
+    try:
+        if args.artex_command == "check":
+            result = asyncio.run(service.check())
+        elif args.artex_command == "list":
+            result = service.tasks()
+        elif args.artex_command == "promote":
+            result = asyncio.run(service.promote(args.assessment_id, args.objective))
+        elif args.artex_command == "status":
+            result = asyncio.run(service.sync(args.assessment_id))
+        else:
+            return 2
+    except ArtexError as exc:
+        print(f"ARTEX error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
 
 
 def _admin_command(args: argparse.Namespace, database: Database, config: AppConfig) -> int:
