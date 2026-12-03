@@ -15,13 +15,14 @@ timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 "$SOURCE_DIR/backup.sh" "/var/backups/wraith-crawler/pre-upgrade-$timestamp"
 systemctl stop wraith-crawler-api || true
 systemctl stop 'wraith-crawler-worker@*.service' || true
-rsync -a --exclude '.git' --exclude '.venv' --exclude 'output' "$SOURCE_DIR/" "$INSTALL_DIR/"
-"$PYTHON_BIN" -m pip install --break-system-packages --ignore-installed --upgrade "$INSTALL_DIR"
+rsync -a --exclude '.git' --exclude '.venv' --exclude '.python-runtime' \
+  --exclude '.python-runtime-stage.*' --exclude 'output' "$SOURCE_DIR/" "$INSTALL_DIR/"
+install_python_package
 install_projectdiscovery_httpx
 migrate_httpx_config_path
 install_cli_launcher
 cd "$INSTALL_DIR"
-runuser -u wraith-crawler --preserve-environment -- "$PYTHON_BIN" -m alembic upgrade head
+run_as_application "$PYTHON_BIN" -S -m alembic upgrade head
 if docker compose version >/dev/null 2>&1; then
   docker compose --env-file "$CONFIG_DIR/metabase.env" -f "$INSTALL_DIR/docker-compose.metabase.yml" up -d
 else
@@ -29,5 +30,5 @@ else
 fi
 systemctl daemon-reload
 install_services
-run_as_application "$PYTHON_BIN" -m wraith_crawler.cli --config "$CONFIG_DIR/config.yaml" doctor
+run_as_application "$PYTHON_BIN" -S -m wraith_crawler.cli --config "$CONFIG_DIR/config.yaml" doctor
 printf 'Upgrade completed. Backup: /var/backups/wraith-crawler/pre-upgrade-%s\n' "$timestamp"

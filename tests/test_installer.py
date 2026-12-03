@@ -104,17 +104,24 @@ def test_system_launcher_refuses_unprivileged_execution() -> None:
     assert "sudo wraith-crawler" in result.stderr
 
 
-def test_production_package_install_uses_system_python_break_flag(tmp_path: Path) -> None:
+def test_production_package_install_uses_private_target(tmp_path: Path) -> None:
     install_script = Path(__file__).resolve().parents[1] / "install.sh"
     fake_python = tmp_path / "python3.12"
     argument_log = tmp_path / "arguments"
-    fake_python.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$WRAITH_TEST_ARGUMENT_LOG"\n')
+    install_dir = tmp_path / "install"
+    fake_python.write_text(
+        '#!/bin/bash\nif [[ "$1" == "-m" && "$2" == "pip" ]]; then '
+        'printf "%s\\n" "$@" > "$WRAITH_TEST_ARGUMENT_LOG"; fi\n'
+    )
     fake_python.chmod(0o755)
     command = r'''
 source "$1"
 PYTHON_BIN="$2"
-INSTALL_DIR="/opt/wraith-crawler"
+INSTALL_DIR="$3"
+PYTHON_RUNTIME_DIR="$INSTALL_DIR/.python-runtime"
+mkdir -p "$INSTALL_DIR"
 install_cli_launcher() { :; }
+verify_python_runtime() { :; }
 install_python_package
 '''
     environment = {**os.environ, "WRAITH_TEST_ARGUMENT_LOG": str(argument_log)}
@@ -126,6 +133,7 @@ install_python_package
             "wraith-installer-test",
             str(install_script),
             str(fake_python),
+            str(install_dir),
         ],
         capture_output=True,
         text=True,
@@ -133,15 +141,25 @@ install_python_package
         env=environment,
     )
     assert result.returncode == 0
-    assert argument_log.read_text().splitlines() == [
+    arguments = argument_log.read_text().splitlines()
+    assert arguments[:7] == [
         "-m",
         "pip",
         "install",
-        "--break-system-packages",
+        "--disable-pip-version-check",
+        "--no-warn-script-location",
         "--ignore-installed",
-        "--upgrade",
-        "/opt/wraith-crawler",
+        "--target",
     ]
+    assert Path(arguments[7]).parent == install_dir
+    assert Path(arguments[7]).name.startswith(".python-runtime-stage.")
+    assert arguments[8:] == [
+        "--upgrade",
+        str(install_dir),
+    ]
+    assert "--break-system-packages" not in arguments
+    assert (install_dir / ".python-runtime").is_dir()
+    assert (install_dir / ".python-runtime").stat().st_mode & 0o777 == 0o755
 
 
 def test_installer_publishes_launcher_before_python_package_install() -> None:
@@ -179,6 +197,27 @@ def test_scanners_run_with_service_account_home() -> None:
     assert 'run_as_application /usr/local/bin/nuclei -update-templates -silent' in installer
 
 
+def test_python_dependencies_use_validated_private_runtime() -> None:
+    root = Path(__file__).resolve().parents[1]
+    installer = (root / "install.sh").read_text()
+    launcher = (root / "deploy" / "wraith-crawler-launcher").read_text()
+    api_service = (root / "deploy" / "wraith-crawler-api.service").read_text()
+    worker_service = (root / "deploy" / "wraith-crawler-worker@.service").read_text()
+    upgrade = (root / "upgrade.sh").read_text()
+    assert 'PYTHON_RUNTIME_DIR="$INSTALL_DIR/.python-runtime"' in installer
+    assert '--target "$stage"' in installer
+    assert "verify_python_runtime \"$stage\"" in installer
+    assert "import psycopg" in installer
+    assert "metadata={installed} module={wraith_crawler.__version__}" in installer
+    assert "PYTHONNOUSERSITE=1" in launcher
+    assert '"$PYTHON_BIN" -S -m wraith_crawler.cli' in launcher
+    assert "PYTHONPATH=/opt/wraith-crawler/.python-runtime" in api_service
+    assert "PYTHONPATH=/opt/wraith-crawler/.python-runtime" in worker_service
+    assert "install_python_package" in upgrade
+    assert "--break-system-packages" not in upgrade
+    assert 'run_as_application "$PYTHON_BIN" -S -m alembic upgrade head' in upgrade
+
+
 def test_database_reconfigure_preserves_active_validation_secrets() -> None:
     installer = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
     function = installer.split("write_runtime_secret() {", 1)[1].split("\n}", 1)[0]
@@ -190,7 +229,7 @@ def test_database_reconfigure_preserves_active_validation_secrets() -> None:
 def test_upgrade_doctor_runs_with_service_account_home() -> None:
     upgrade = (Path(__file__).resolve().parents[1] / "upgrade.sh").read_text()
     assert (
-        'run_as_application "$PYTHON_BIN" -m wraith_crawler.cli '
+        'run_as_application "$PYTHON_BIN" -S -m wraith_crawler.cli '
         '--config "$CONFIG_DIR/config.yaml" doctor'
     ) in upgrade
 

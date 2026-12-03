@@ -9,6 +9,7 @@ DATA_DIR="/var/lib/wraith-crawler"
 LOG_DIR="/var/log/wraith-crawler"
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON_BIN=""
+PYTHON_RUNTIME_DIR="$INSTALL_DIR/.python-runtime"
 PD_HTTPX="/usr/local/lib/wraith-crawler/bin/httpx"
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
@@ -20,6 +21,8 @@ run_as_application() {
     XDG_CONFIG_HOME="$DATA_DIR/.config" \
     XDG_CACHE_HOME="$DATA_DIR/.cache" \
     XDG_DATA_HOME="$DATA_DIR/.local/share" \
+    PYTHONPATH="$PYTHON_RUNTIME_DIR" \
+    PYTHONNOUSERSITE=1 \
     "$@"
 }
 
@@ -188,7 +191,7 @@ select_system_python() {
     || fail "Wraith Crawler requires Python 3.12 or newer: $python_bin"
   [[ "$python_bin" == /* ]] || python_bin="$(command -v "$python_bin")"
   PYTHON_BIN="$python_bin"
-  run_as_application "$PYTHON_BIN" -c 'import sys; raise SystemExit(sys.version_info < (3, 12))' \
+  run_as_application "$PYTHON_BIN" -S -c 'import sys; raise SystemExit(sys.version_info < (3, 12))' \
     || fail "The service account cannot execute the selected Python interpreter: $PYTHON_BIN"
   if ! "$PYTHON_BIN" -m pip --version >/dev/null 2>&1; then
     "$PYTHON_BIN" -m ensurepip --upgrade >/dev/null 2>&1 \
@@ -196,21 +199,73 @@ select_system_python() {
   fi
 }
 
+verify_python_runtime() {
+  local runtime_dir="$1"
+  (
+    cd /
+    WRAITH_PRIVATE_RUNTIME="$runtime_dir" \
+      PYTHONPATH="$runtime_dir" PYTHONNOUSERSITE=1 "$PYTHON_BIN" -S - <<'PY'
+import importlib.metadata
+import os
+from pathlib import Path
+
+import psycopg
+import sqlalchemy
+import wraith_crawler
+
+root = Path(os.environ["WRAITH_PRIVATE_RUNTIME"]).resolve()
+for module in (psycopg, sqlalchemy, wraith_crawler):
+    location = Path(module.__file__).resolve()
+    if not location.is_relative_to(root):
+        raise SystemExit(f"{module.__name__} loaded outside the private runtime: {location}")
+installed = importlib.metadata.version("wraith-crawler")
+if installed != wraith_crawler.__version__:
+    raise SystemExit(
+        f"Wraith package metadata mismatch: metadata={installed} module={wraith_crawler.__version__}"
+    )
+PY
+  )
+}
+
 install_python_package() {
-  # Kali/Debian Python packages intentionally lack pip RECORD metadata. Install
-  # a coherent application dependency set into /usr/local without attempting
-  # to uninstall distribution-owned files from /usr/lib/python3/dist-packages.
-  # pip can replace the CLI entry point before a later dependency fails. Keep
-  # control long enough to restore the managed launcher on either outcome.
-  local pip_status
+  # Use the selected system interpreter without sharing its package directory.
+  # A fresh --target tree prevents Kali tools and old compiled psycopg modules
+  # from contaminating Wraith, while avoiding a production virtualenv.
+  local pip_status stage previous="$INSTALL_DIR/.python-runtime.previous"
+  if [[ ! -d "$PYTHON_RUNTIME_DIR" && -d "$previous" ]]; then
+    mv "$previous" "$PYTHON_RUNTIME_DIR"
+  fi
+  stage="$(mktemp -d "$INSTALL_DIR/.python-runtime-stage.XXXXXX")"
   set +e
   "$PYTHON_BIN" -m pip install \
-    --break-system-packages --ignore-installed --upgrade "$INSTALL_DIR"
+    --disable-pip-version-check --no-warn-script-location \
+    --ignore-installed --target "$stage" --upgrade "$INSTALL_DIR"
   pip_status=$?
   set -e
+  if (( pip_status != 0 )); then
+    rm -rf -- "$stage"
+    install_cli_launcher
+    fail "Python package installation failed. The managed launcher was restored; review the pip error above."
+  fi
+  if ! verify_python_runtime "$stage"; then
+    rm -rf -- "$stage"
+    install_cli_launcher
+    fail "The private Python runtime failed import or package-version validation. The previous runtime was preserved."
+  fi
+  # mktemp creates mode 0700, but the system services run as wraith-crawler.
+  # Keep the verified runtime root-owned and readable/executable by that account.
+  chmod 0755 "$stage"
+  rm -rf -- "$previous"
+  if [[ -d "$PYTHON_RUNTIME_DIR" ]]; then
+    mv "$PYTHON_RUNTIME_DIR" "$previous"
+  fi
+  if ! mv "$stage" "$PYTHON_RUNTIME_DIR"; then
+    [[ -d "$previous" ]] && mv "$previous" "$PYTHON_RUNTIME_DIR"
+    install_cli_launcher
+    fail "Unable to activate the private Python runtime. The previous runtime was restored."
+  fi
+  rm -rf -- "$previous"
   install_cli_launcher
-  (( pip_status == 0 )) \
-    || fail "Python package installation failed. The managed launcher was restored; review the pip error above."
 }
 
 record_python_runtime() {
@@ -280,24 +335,22 @@ install_application() {
     "$DATA_DIR/.config" "$DATA_DIR/.cache" "$DATA_DIR/.local" \
     "$DATA_DIR/.local/share" "$DATA_DIR/nuclei-templates"
   install -d -o root -g "$APP_USER" -m 0750 "$CONFIG_DIR"
-  rsync -a --delete --exclude '.git' --exclude '.venv' --exclude 'output' "$SOURCE_DIR/" "$INSTALL_DIR/"
+  rsync -a --delete --exclude '.git' --exclude '.venv' --exclude '.python-runtime' \
+    --exclude '.python-runtime-stage.*' --exclude 'output' "$SOURCE_DIR/" "$INSTALL_DIR/"
   # Publish the command before Python installation so interrupted installs
   # never leave the operator with an unexplained "command not found".
   install_cli_launcher
   select_system_python
   install_python_package
-  # pip writes its generated wraith-crawler console entry point. Replace it
-  # immediately so any subsequent interruption still leaves the safe launcher.
+  # Keep the managed root launcher authoritative over private pip entry points.
   install_cli_launcher
-  # The Python httpx distribution may write an unrelated /usr/local/bin/httpx
-  # console script. The scanner lives at a collision-free private path.
+  # The ProjectDiscovery scanner remains at a collision-free private path.
   install_projectdiscovery_httpx
   chown -R "$APP_USER:$APP_USER" "$INSTALL_DIR" "$DATA_DIR" "$LOG_DIR"
   run_as_application /usr/local/bin/nuclei -update-templates -silent || true
   record_python_runtime
   migrate_httpx_config_path
-  # pip creates its own console entry point; restore the managed launcher that
-  # loads protected runtime configuration and drops privileges.
+  # Restore and verify the launcher that loads protected runtime configuration.
   install_cli_launcher
 }
 
@@ -308,7 +361,8 @@ write_runtime_secret() {
       grep -E '^WRAITH_(SSRF|IDOR|TRAVERSAL|XXE|JWT|ARTEX)_[A-Z0-9_]+=' "$CONFIG_DIR/runtime.env" || true
     )"
   fi
-  database_url="$(DB_HOST="$DB_HOST" DB_PORT="$DB_PORT" DB_NAME="$DB_NAME" DB_USER="$DB_USER" DB_PASSWORD="$DB_PASSWORD" "$PYTHON_BIN" - <<'PY'
+  database_url="$(DB_HOST="$DB_HOST" DB_PORT="$DB_PORT" DB_NAME="$DB_NAME" DB_USER="$DB_USER" DB_PASSWORD="$DB_PASSWORD" \
+    PYTHONPATH="$PYTHON_RUNTIME_DIR" PYTHONNOUSERSITE=1 "$PYTHON_BIN" -S - <<'PY'
 import os
 from sqlalchemy.engine import URL
 print(URL.create(
@@ -336,7 +390,7 @@ PY
 run_migrations() {
   set -a; . "$CONFIG_DIR/runtime.env"; set +a
   cd "$INSTALL_DIR"
-  run_as_application "$PYTHON_BIN" -m alembic upgrade head
+  run_as_application "$PYTHON_BIN" -S -m alembic upgrade head
 }
 
 prompt_admin() {
@@ -348,7 +402,7 @@ prompt_admin() {
   prompt_secret_confirmed 'Administrator password'; ADMIN_PASSWORD="$REPLY_SECRET"; unset REPLY_SECRET
   set -a; . "$CONFIG_DIR/runtime.env"; set +a
   printf '%s\n' "$ADMIN_PASSWORD" | run_as_application \
-    "$PYTHON_BIN" -m wraith_crawler.cli --config "$CONFIG_DIR/config.yaml" admin create \
+    "$PYTHON_BIN" -S -m wraith_crawler.cli --config "$CONFIG_DIR/config.yaml" admin create \
     --username "$ADMIN_USER" --password-stdin --role admin
   unset ADMIN_PASSWORD
 }
@@ -468,7 +522,8 @@ install_metabase() {
     fail "Metabase did not become healthy within five minutes."
   fi
   set -a; . "$CONFIG_DIR/metabase.env"; set +a
-  "$PYTHON_BIN" "$INSTALL_DIR/scripts/provision_metabase.py" --url http://127.0.0.1:3000
+  PYTHONPATH="$PYTHON_RUNTIME_DIR" PYTHONNOUSERSITE=1 \
+    "$PYTHON_BIN" -S "$INSTALL_DIR/scripts/provision_metabase.py" --url http://127.0.0.1:3000
 }
 
 repair_existing() {
@@ -481,7 +536,7 @@ repair_existing() {
   install_services
   install_metabase
   set -a; . "$CONFIG_DIR/runtime.env"; set +a
-  run_as_application "$PYTHON_BIN" -m wraith_crawler.cli --config "$CONFIG_DIR/config.yaml" doctor
+  run_as_application "$PYTHON_BIN" -S -m wraith_crawler.cli --config "$CONFIG_DIR/config.yaml" doctor
   printf '\nWraith Crawler repair completed without changing database or administrator credentials.\n'
 }
 
@@ -493,7 +548,7 @@ install_services() {
   systemctl daemon-reload
   systemctl enable --now wraith-crawler-api
   worker_count="$(
-    run_as_application "$PYTHON_BIN" -c \
+    run_as_application "$PYTHON_BIN" -S -c \
       "from wraith_crawler.config import load_config; print(load_config('$CONFIG_DIR/config.yaml').queue.worker_count)"
   )"
   for ((worker = 1; worker <= worker_count; worker++)); do
@@ -527,7 +582,7 @@ main() {
   install_services
   install_metabase
   set -a; . "$CONFIG_DIR/runtime.env"; set +a
-  run_as_application "$PYTHON_BIN" -m wraith_crawler.cli --config "$CONFIG_DIR/config.yaml" doctor
+  run_as_application "$PYTHON_BIN" -S -m wraith_crawler.cli --config "$CONFIG_DIR/config.yaml" doctor
   unset DB_PASSWORD
   printf '\nWraith Crawler installed.\nAPI: http://127.0.0.1:8080\nMetabase: http://127.0.0.1:3000\n'
   printf 'Commands: systemctl status wraith-crawler-api wraith-crawler-worker@1 wraith-crawler-worker@2 | sudo wraith-crawler doctor | %s/backup.sh\n' "$INSTALL_DIR"

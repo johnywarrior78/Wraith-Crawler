@@ -11,6 +11,13 @@ read -r confirmation
 [[ "$confirmation" == "RESTORE" ]] || exit 1
 set -a; . /etc/wraith-crawler/runtime.env; . /etc/wraith-crawler/metabase.env; set +a
 PYTHON_BIN="${WRAITH_PYTHON_EXECUTABLE:-/opt/wraith-crawler/.venv/bin/python}"
+PYTHON_RUNTIME_DIR="/opt/wraith-crawler/.python-runtime"
+python_path=""
+python_flags=()
+if [[ -d "$PYTHON_RUNTIME_DIR" ]]; then
+  python_path="$PYTHON_RUNTIME_DIR"
+  python_flags=(-S)
+fi
 systemctl stop wraith-crawler-api || true
 if docker compose version >/dev/null 2>&1; then
   COMPOSE=(docker compose)
@@ -18,7 +25,7 @@ else
   COMPOSE=(docker-compose)
 fi
 "${COMPOSE[@]}" --env-file /etc/wraith-crawler/metabase.env -f /opt/wraith-crawler/docker-compose.metabase.yml stop metabase
-"$PYTHON_BIN" - "$backup_dir/wraith.sql" <<'PY'
+PYTHONPATH="$python_path" PYTHONNOUSERSITE=1 "$PYTHON_BIN" "${python_flags[@]}" - "$backup_dir/wraith.sql" <<'PY'
 import os, subprocess, sys
 from sqlalchemy.engine import make_url
 url = make_url(os.environ["WRAITH_DATABASE_URL"])

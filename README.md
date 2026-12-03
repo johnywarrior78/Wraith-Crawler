@@ -23,7 +23,7 @@ It is designed for repeatable assessment workflows where scope, evidence, scanne
 
 ## Supported production systems
 
-The production installer supports current Debian, Ubuntu, and Kali Linux systems with Python 3.12 or newer. It installs the application directly against the selected system Python; it does not create a production virtual environment.
+The production installer supports current Debian, Ubuntu, and Kali Linux systems with Python 3.12 or newer. It uses the selected system interpreter but installs Wraith's Python packages into a fresh private runtime under `/opt/wraith-crawler/.python-runtime`; it does not create a production virtual environment or modify the distribution's Python packages.
 
 The installer provisions:
 

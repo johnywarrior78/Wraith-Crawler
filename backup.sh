@@ -8,7 +8,14 @@ mkdir -p "$target"
 chmod 0700 "$target"
 set -a; . "$CONFIG_DIR/runtime.env"; . "$CONFIG_DIR/metabase.env"; set +a
 PYTHON_BIN="${WRAITH_PYTHON_EXECUTABLE:-/opt/wraith-crawler/.venv/bin/python}"
-"$PYTHON_BIN" - "$target/wraith.sql" <<'PY'
+PYTHON_RUNTIME_DIR="/opt/wraith-crawler/.python-runtime"
+python_path=""
+python_flags=()
+if [[ -d "$PYTHON_RUNTIME_DIR" ]]; then
+  python_path="$PYTHON_RUNTIME_DIR"
+  python_flags=(-S)
+fi
+PYTHONPATH="$python_path" PYTHONNOUSERSITE=1 "$PYTHON_BIN" "${python_flags[@]}" - "$target/wraith.sql" <<'PY'
 import os, subprocess, sys
 from sqlalchemy.engine import make_url
 url = make_url(os.environ["WRAITH_DATABASE_URL"])

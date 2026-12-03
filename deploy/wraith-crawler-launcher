@@ -7,6 +7,7 @@ INSTALL_DIR="/opt/wraith-crawler"
 CONFIG_DIR="/etc/wraith-crawler"
 RUNTIME_ENV="$CONFIG_DIR/runtime.env"
 APP_HOME="/var/lib/wraith-crawler"
+PYTHON_RUNTIME_DIR="$INSTALL_DIR/.python-runtime"
 
 if [[ ${EUID} -ne 0 && "$(id -un)" != "$APP_USER" ]]; then
   printf 'Wraith Crawler requires access to protected runtime credentials. Run the command with: sudo wraith-crawler ...\n' >&2
@@ -23,10 +24,18 @@ export HOME="$APP_HOME"
 export XDG_CONFIG_HOME="$APP_HOME/.config"
 export XDG_CACHE_HOME="$APP_HOME/.cache"
 export XDG_DATA_HOME="$APP_HOME/.local/share"
+if [[ -d "$PYTHON_RUNTIME_DIR" ]]; then
+  export PYTHONPATH="$PYTHON_RUNTIME_DIR"
+else
+  # Transitional fallback for an older installation whose first private
+  # runtime build has not completed yet.
+  unset PYTHONPATH
+fi
+export PYTHONNOUSERSITE=1
 cd "$INSTALL_DIR"
 
 if [[ "$(id -un)" == "$APP_USER" ]]; then
-  exec "$PYTHON_BIN" -m wraith_crawler.cli --config "$CONFIG_DIR/config.yaml" "$@"
+  exec "$PYTHON_BIN" -S -m wraith_crawler.cli --config "$CONFIG_DIR/config.yaml" "$@"
 fi
 exec runuser -u "$APP_USER" --preserve-environment -- \
-  "$PYTHON_BIN" -m wraith_crawler.cli --config "$CONFIG_DIR/config.yaml" "$@"
+  "$PYTHON_BIN" -S -m wraith_crawler.cli --config "$CONFIG_DIR/config.yaml" "$@"
