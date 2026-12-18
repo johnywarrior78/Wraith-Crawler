@@ -222,8 +222,9 @@ def test_database_reconfigure_preserves_active_validation_secrets() -> None:
     installer = (Path(__file__).resolve().parents[1] / "install.sh").read_text()
     function = installer.split("write_runtime_secret() {", 1)[1].split("\n}", 1)[0]
     assert "preserved_validation" in function
-    assert "^WRAITH_(SSRF|IDOR|TRAVERSAL|XXE|JWT|ARTEX)_[A-Z0-9_]+=" in function
+    assert "^WRAITH_(SSRF|IDOR|TRAVERSAL|XXE|JWT|ARTEX|MCP|WORKER)_[A-Z0-9_]+=" in function
     assert "printf '%s\\n' \"$preserved_validation\"" in function
+    assert '[[ ! -f "$CONFIG_DIR/config.yaml" ]]' in function
 
 
 def test_upgrade_doctor_runs_with_service_account_home() -> None:
@@ -241,10 +242,21 @@ def test_installer_enables_bounded_campaign_workers() -> None:
     assert "wraith-crawler-worker@.service" in installer
     assert ".queue.worker_count" in installer
     assert 'worker_units+=("wraith-crawler-worker@$worker")' in installer
+    assert "systemctl disable --now" in installer
     assert "wraith-crawler worker --worker-id %H-%i" in service
     assert "/usr/bin/false" not in service
     assert "MemoryMax=" in service
     assert "TasksMax=" in service
+
+
+def test_installer_publishes_resource_aware_worker_scaler() -> None:
+    root = Path(__file__).resolve().parents[1]
+    installer = (root / "install.sh").read_text()
+    scaler = (root / "deploy" / "wraith-crawler-workers").read_text()
+    assert "install_worker_scaler" in installer
+    assert "workers plan --requested" in scaler
+    assert "WRAITH_WORKER_COUNT" in scaler
+    assert "systemctl enable --now" in scaler
 
 
 def test_installer_restores_launcher_when_pip_fails() -> None:

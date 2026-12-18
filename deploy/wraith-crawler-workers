@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Wraith Crawler root-only campaign worker scaler
+set -Eeuo pipefail
+
+CONFIG_DIR="/etc/wraith-crawler"
+RUNTIME_ENV="$CONFIG_DIR/runtime.env"
+WRAITH="/usr/local/bin/wraith-crawler"
+
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+[[ ${EUID} -eq 0 ]] || fail "Run with sudo: sudo wraith-crawler-workers ..."
+[[ -x "$WRAITH" ]] || fail "Managed Wraith Crawler launcher is missing: $WRAITH"
+[[ -r "$RUNTIME_ENV" ]] || fail "Runtime configuration is missing: $RUNTIME_ENV"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  sudo wraith-crawler-workers plan [--targets N] [--schemeless] [--requested N] [--json]
+  sudo wraith-crawler-workers set COUNT [--force]
+  sudo wraith-crawler-workers status
+EOF
+}
+
+reconcile() {
+  local count="$1" worker
+  local -a desired=()
+  for ((worker = 1; worker <= count; worker++)); do
+    desired+=("wraith-crawler-worker@$worker.service")
+  done
+  systemctl daemon-reload
+  systemctl enable --now "${desired[@]}"
+  for ((worker = count + 1; worker <= 64; worker++)); do
+    unit="wraith-crawler-worker@$worker.service"
+    if systemctl is-enabled --quiet "$unit" 2>/dev/null \
+      || systemctl is-active --quiet "$unit" 2>/dev/null; then
+      systemctl disable --now "$unit"
+    fi
+  done
+}
+
+action="${1:-}"
+case "$action" in
+  plan)
+    shift
+    exec "$WRAITH" workers plan "$@"
+    ;;
+  status)
+    "$WRAITH" workers plan --json || true
+    printf '\nActive worker units:\n'
+    for worker in $(seq 1 64); do
+      unit="wraith-crawler-worker@$worker.service"
+      systemctl is-active --quiet "$unit" 2>/dev/null && printf '  %s\n' "$unit"
+    done
+    ;;
+  set)
+    count="${2:-}"
+    force="${3:-}"
+    [[ "$count" =~ ^[0-9]+$ ]] || fail "COUNT must be an integer from 1 to 64."
+    (( count >= 1 && count <= 64 )) || fail "COUNT must be between 1 and 64."
+    [[ -z "$force" || "$force" == "--force" ]] || fail "Unknown option: $force"
+    set +e
+    plan_json="$($WRAITH workers plan --requested "$count" --json)"
+    plan_status=$?
+    set -e
+    [[ -n "$plan_json" ]] || fail "Worker capacity planning failed."
+    safe_limit="$(jq -r '.safe_worker_limit' <<<"$plan_json")"
+    if (( plan_status != 0 )) && [[ "$force" != "--force" ]]; then
+      printf '%s\n' "$plan_json" >&2
+      fail "Requested count exceeds the conservative limit $safe_limit; resize the host or repeat with --force after load testing."
+    fi
+    temporary="$(mktemp "$CONFIG_DIR/runtime.env.XXXXXX")"
+    grep -v '^WRAITH_WORKER_COUNT=' "$RUNTIME_ENV" > "$temporary" || true
+    printf 'WRAITH_WORKER_COUNT=%s\n' "$count" >> "$temporary"
+    chown root:wraith-crawler "$temporary"
+    chmod 0640 "$temporary"
+    mv "$temporary" "$RUNTIME_ENV"
+    reconcile "$count"
+    printf 'Configured and reconciled %s campaign worker(s).\n' "$count"
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

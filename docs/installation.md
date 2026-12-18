@@ -8,7 +8,7 @@ The installer targets Debian, Ubuntu, and Kali. Run it from a fresh checkout as 
 sudo ./install.sh
 ```
 
-It installs system dependencies, Python packaging support, Go/Node tooling, ProjectDiscovery HTTPX, Katana, Nuclei, Dalfox, SQLMap, Nikto, Retire.js, PostgreSQL, Docker, and Metabase. It uses the selected system Python interpreter, creates a service user, systemd API service, two bounded campaign workers, migrations, reporting views, a read-only reporting account, and nine Metabase dashboards.
+It installs system dependencies, Python packaging support, Go/Node tooling, ProjectDiscovery HTTPX, Katana, Nuclei, Dalfox, SQLMap, Nikto, Retire.js, PostgreSQL, Docker, and Metabase. It uses the selected system Python interpreter, creates a service user, systemd API service, four bounded campaign workers, migrations, reporting views, a read-only reporting account, and nine Metabase dashboards.
 
 Production installation uses a system Python 3.12+ interpreter directly—no virtual environment is created. Wraith and all of its Python dependencies are built into a fresh `/opt/wraith-crawler/.python-runtime` target directory. The installer validates imports and package-version consistency before atomically activating it. Runtime commands use Python's `-S` isolation together with that private import path, so global site-packages and stale compiled extensions are not visible. This prevents Wraith from replacing or inheriting Kali/Debian tools and compiled modules in `/usr/lib` or `/usr/local`, while retaining the operator's requirement to use the system interpreter rather than a venv. The selected absolute interpreter is recorded as `WRAITH_PYTHON_EXECUTABLE` in the protected runtime environment. A managed launcher is installed at `/usr/local/bin/wraith-crawler` with a PATH-visible `/usr/bin/wraith-crawler` command link; run operational commands as `sudo wraith-crawler ...`. The launcher loads `/etc/wraith-crawler/runtime.env`, activates the private import path without putting secrets on the command line, changes to the application directory, and drops privileges to the `wraith-crawler` service account.
 
@@ -26,16 +26,16 @@ The application administrator prompt is separate. Its password is hashed with Ar
 
 ## Campaign workers
 
-The default configuration starts two instances of `wraith-crawler-worker@.service`. Each instance claims one durable target job at a time and has systemd CPU, memory, and process limits. Configure `queue.worker_count` before installation or Repair to change the number enabled by the installer. Existing extra instances are not automatically disabled when the count is reduced.
+The default configuration starts four instances of `wraith-crawler-worker@.service`. Each instance claims one durable target job at a time and has systemd CPU, memory, and process limits. Use the root-only scaler to calculate and apply a count; it persists `WRAITH_WORKER_COUNT` and reconciles extra instances when scaling down.
 
 After installation, verify the queue services:
 
 ```bash
-sudo systemctl status wraith-crawler-worker@1 wraith-crawler-worker@2
+sudo wraith-crawler-workers status
 sudo wraith-crawler campaign list
 ```
 
-Do not increase worker count merely to reduce elapsed time. Each worker can launch external scanners, so capacity planning must cover aggregate RAM, CPU, PostgreSQL connections, file descriptors, outbound traffic, and the target's authorized rate limits.
+Each worker can launch external scanners, so capacity planning must cover aggregate RAM, CPU, PostgreSQL connections, file descriptors, outbound traffic, and the target's authorized rate limits. See [large-campaign scaling](scaling.md).
 
 ARTEX is optional and is not installed by Wraith. If it is deployed separately, keep it loopback-only or behind TLS and follow [the ARTEX handoff guide](artex.md). Wraith's own campaign workers remain responsible for bulk target throughput.
 

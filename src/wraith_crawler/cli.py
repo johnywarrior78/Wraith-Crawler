@@ -18,6 +18,7 @@ from pydantic import SecretStr
 from .api import create_app
 from .artex import ArtexError, ArtexService
 from .campaigns import CampaignQueue, CampaignWorker
+from .capacity import worker_capacity_plan
 from .config import AppConfig, load_config
 from .coverage import coverage_matrix
 from .doctor import Doctor
@@ -25,6 +26,7 @@ from .domain import TargetInput
 from .engine import ScanEngine
 from .enums import RoleName, ScanProfile
 from .logging import configure_logging
+from .mcp_bridge import MCPBridgeError, MCPBridgeService
 from .persistence.database import Database
 from .persistence.models import Report
 from .reporting import ExcelReportGenerator, PDFReportGenerator
@@ -94,6 +96,17 @@ def parser() -> argparse.ArgumentParser:
     campaign_jobs.add_argument("--offset", type=int, default=0)
     campaign_retry = campaign_sub.add_parser("retry")
     campaign_retry.add_argument("campaign_id")
+    workers = sub.add_parser("workers", help="Plan safe campaign-worker capacity")
+    workers_sub = workers.add_subparsers(dest="workers_command", required=True)
+    workers_plan = workers_sub.add_parser("plan", help="Calculate a conservative host limit")
+    workers_plan.add_argument("--requested", type=int, help="Worker count to evaluate")
+    workers_plan.add_argument("--targets", type=int, help="Input target count")
+    workers_plan.add_argument(
+        "--schemeless",
+        action="store_true",
+        help="Account for bare targets expanding to HTTPS and HTTP jobs",
+    )
+    workers_plan.add_argument("--json", action="store_true")
     artex = sub.add_parser("artex", help="Promote completed Wraith assessments to ARTEX")
     artex_sub = artex.add_subparsers(dest="artex_command", required=True)
     artex_sub.add_parser("check", help="Check ARTEX health and authentication")
@@ -103,6 +116,24 @@ def parser() -> argparse.ArgumentParser:
     artex_promote.add_argument("--objective")
     artex_status = artex_sub.add_parser("status", help="Synchronize task status and findings")
     artex_status.add_argument("assessment_id")
+    mcp = sub.add_parser("mcp", help="Use allowlisted tools on a configured MCP server")
+    mcp_sub = mcp.add_subparsers(dest="mcp_command", required=True)
+    mcp_check = mcp_sub.add_parser("check", help="Check configured MCP server tool contracts")
+    mcp_check.add_argument("--server")
+    mcp_tools = mcp_sub.add_parser("tools", help="List allowlisted tools advertised by a server")
+    mcp_tools.add_argument("server")
+    mcp_run = mcp_sub.add_parser("run", help="Run one allowlisted tool for one assessment")
+    mcp_run.add_argument("assessment_id")
+    mcp_run.add_argument("server")
+    mcp_run.add_argument("tool")
+    mcp_run.add_argument(
+        "--confirm-authorized",
+        action="store_true",
+        help="Confirm authorization for this exact assessment target",
+    )
+    mcp_history = mcp_sub.add_parser("history", help="List recorded MCP invocations")
+    mcp_history.add_argument("--assessment-id")
+    mcp_history.add_argument("--limit", type=int, default=100)
     return root
 
 
@@ -197,6 +228,37 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "coverage":
         print(json.dumps(coverage_matrix(), indent=2))
         return 0
+    if args.command == "workers":
+        if args.workers_command != "plan":
+            return 2
+        if args.requested is not None and not 1 <= args.requested <= 64:
+            parser().error("--requested must be between 1 and 64")
+        if args.targets is not None and args.targets < 1:
+            parser().error("--targets must be greater than zero")
+        plan = worker_capacity_plan(
+            config,
+            requested_workers=args.requested,
+            targets=args.targets,
+            schemeless=args.schemeless,
+        )
+        if args.json:
+            print(json.dumps(plan, indent=2))
+        else:
+            print(
+                f"Requested workers: {plan['requested_workers']}\n"
+                f"Conservative host limit: {plan['safe_worker_limit']}\n"
+                f"Recommended now: {plan['recommended_workers']}\n"
+                f"Binding constraints: {', '.join(plan['binding_constraints']) or 'none'}"
+            )
+            campaign = plan["campaign"]
+            if campaign["estimated_jobs"] is not None:
+                print(
+                    f"Estimated jobs: {campaign['estimated_jobs']}\n"
+                    f"Estimated worker waves: {campaign['estimated_worker_waves']}"
+                )
+            for warning in plan["warnings"]:
+                print(f"WARNING: {warning}")
+        return 0 if plan["within_safe_limit"] else 1
     try:
         database_url = config.database.sqlalchemy_url()
     except ValueError as exc:
@@ -214,10 +276,18 @@ def main(argv: list[str] | None = None) -> int:
         run_migrations(database_url)
         print("Migrations completed")
         return 0
+    worker_process = args.command == "worker"
     database = Database(
         database_url,
-        pool_size=config.database.pool_size,
+        pool_size=(
+            config.queue.worker_database_pool_size
+            if worker_process
+            else config.database.pool_size
+        ),
         pool_timeout=config.database.pool_timeout,
+        max_overflow=(
+            config.queue.worker_database_max_overflow if worker_process else None
+        ),
     )
     if args.command == "doctor":
         checks = Doctor(database, config).run()
@@ -247,6 +317,8 @@ def main(argv: list[str] | None = None) -> int:
         return _campaign_command(args, database)
     if args.command == "artex":
         return _artex_command(args, database, config)
+    if args.command == "mcp":
+        return _mcp_command(args, database, config)
 
     if not args.url and not args.file:
         parser().error("provide --url or --file, or use a subcommand")
@@ -350,6 +422,33 @@ def _artex_command(args: argparse.Namespace, database: Database, config: AppConf
             return 2
     except ArtexError as exc:
         print(f"ARTEX error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def _mcp_command(args: argparse.Namespace, database: Database, config: AppConfig) -> int:
+    service = MCPBridgeService(database, config)
+    try:
+        if args.mcp_command == "check":
+            result = asyncio.run(service.check(args.server))
+        elif args.mcp_command == "tools":
+            result = asyncio.run(service.tools(args.server))
+        elif args.mcp_command == "run":
+            result = asyncio.run(
+                service.invoke(
+                    args.assessment_id,
+                    args.server,
+                    args.tool,
+                    confirmed_authorized=args.confirm_authorized,
+                )
+            )
+        elif args.mcp_command == "history":
+            result = service.history(args.assessment_id, args.limit)
+        else:
+            return 2
+    except MCPBridgeError as exc:
+        print(f"MCP error: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2))
     return 0

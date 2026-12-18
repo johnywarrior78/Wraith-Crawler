@@ -19,9 +19,11 @@ sudo wraith-crawler campaign list
 sudo wraith-crawler campaign status CAMPAIGN_ID
 sudo wraith-crawler campaign jobs CAMPAIGN_ID --limit 100
 sudo wraith-crawler campaign retry CAMPAIGN_ID
+sudo wraith-crawler workers plan --targets 7000 --schemeless --requested 8
 sudo wraith-crawler artex check
 sudo wraith-crawler artex promote ASSESSMENT_ID
 sudo wraith-crawler artex status ASSESSMENT_ID
+sudo wraith-crawler mcp check --server hexstrike
 ```
 
 These examples use the installed `/usr/local/bin/wraith-crawler` launcher. In an editable development virtualenv, invoke `wraith-crawler` directly without `sudo`.
@@ -48,20 +50,23 @@ sudo wraith-crawler campaign jobs CAMPAIGN_ID --limit 100 --offset 0
 
 Failed jobs retry automatically with bounded backoff. After correcting a persistent failure, requeue only exhausted jobs with `campaign retry`. Worker death does not lose the campaign: an expired lease marks the interrupted assessment failed and makes the target available to another worker, up to the configured attempt limit.
 
-The production installer starts `wraith-crawler-worker@1` and `wraith-crawler-worker@2` by default. Inspect them with:
+The production installer starts four workers by default. Inspect them with:
 
 ```bash
-sudo systemctl status wraith-crawler-worker@1 wraith-crawler-worker@2
+sudo wraith-crawler-workers status
 sudo journalctl -u 'wraith-crawler-worker@*' --since today
 ```
 
-Add another worker only after checking memory, database connections, and assessment authorization:
+Plan and apply a count only after checking assessment authorization and the target-side rate limit:
 
 ```bash
-sudo systemctl enable --now wraith-crawler-worker@3
+sudo wraith-crawler-workers plan --targets 7000 --schemeless --requested 8
+sudo wraith-crawler-workers set 8
 ```
 
 Each worker processes one target at a time and uses the lower `queue.worker_plugin_concurrency` limit. The systemd template also applies CPU, memory, and process ceilings so a scanner failure is contained to its worker.
+
+The planner exits nonzero when the requested count exceeds its conservative CPU, available-memory, or database-worker limit. `set` honors that result. `--force` exists for a host that has been independently load-tested; it does not change the cgroup limits or the target's authorization.
 
 Inline execution is refused when expanded input exceeds `queue.inline_target_limit` (100 by default). This prevents accidental use of the legacy in-process batch path for an inventory that belongs in the durable queue.
 
@@ -86,5 +91,19 @@ sudo wraith-crawler artex list
 ```
 
 The generated ARTEX task permits only the assessment's exact hostname, enables the target approval gate, disables seed-first execution, and states non-destructive constraints. ARTEX remains a separate service; see [ARTEX handoff](artex.md).
+
+## MCP tools
+
+MCP calls are explicit and per assessment. `mcp check` verifies that configured allowlisted tools are actually advertised. `mcp run` requires a completed or partial assessment and `--confirm-authorized`; Wraith generates the tool's target argument from that assessment and accepts no arbitrary command-line arguments.
+
+```bash
+sudo wraith-crawler mcp check --server hexstrike
+sudo wraith-crawler mcp tools hexstrike
+sudo wraith-crawler mcp run ASSESSMENT_ID hexstrike nuclei_scan \
+  --confirm-authorized
+sudo wraith-crawler mcp history --assessment-id ASSESSMENT_ID
+```
+
+See [MCP offensive-tool bridge](mcp.md) for deployment and allowlist configuration.
 
 The focused detection workflow includes its declared prerequisites: `seed_http` captures the initial response, `html_discovery` supplies evidence-derived in-scope paths, `cookie_security` inventories likely authentication/session cookies without retaining their values, `cms_detection` applies passive multi-signal fingerprints, and `directory_listing` performs bounded GET checks against at most 10 discovered directory candidates.

@@ -201,6 +201,20 @@ def test_coverage_does_not_require_database_credentials(capsys, monkeypatch) -> 
     assert '"category": "A01:2021"' in capsys.readouterr().out
 
 
+def test_worker_count_loads_from_protected_environment(monkeypatch) -> None:
+    monkeypatch.setenv("WRAITH_WORKER_COUNT", "9")
+    monkeypatch.setenv("WRAITH_WORKER_PLUGIN_CONCURRENCY", "3")
+    config = load_config()
+    assert config.queue.worker_count == 9
+    assert config.queue.worker_plugin_concurrency == 3
+
+
+def test_worker_plan_does_not_require_database_credentials(capsys, monkeypatch) -> None:
+    monkeypatch.setattr("wraith_crawler.cli.configure_logging", lambda *_args, **_kwargs: None)
+    assert main(["workers", "plan", "--requested", "1", "--targets", "7000"]) == 0
+    assert "Estimated jobs: 7000" in capsys.readouterr().out
+
+
 def test_explicit_viewer_role_does_not_implicitly_add_admin() -> None:
     args = parser().parse_args(["admin", "create", "--role", "viewer"])
     assert args.role == ["viewer"]

@@ -53,8 +53,15 @@ class RateConfig(BaseModel):
 
 
 class QueueConfig(BaseModel):
-    worker_count: int = Field(default=2, ge=1, le=64)
+    worker_count: int = Field(default=4, ge=1, le=64)
     worker_plugin_concurrency: int = Field(default=2, ge=1, le=8)
+    worker_memory_mb: int = Field(default=1536, ge=512, le=65_536)
+    host_reserved_memory_mb: int = Field(default=4096, ge=512, le=262_144)
+    worker_cpu_cores: float = Field(default=1.5, ge=0.25, le=16.0)
+    worker_database_pool_size: int = Field(default=3, ge=1, le=10)
+    worker_database_max_overflow: int = Field(default=1, ge=0, le=10)
+    database_connection_budget: int = Field(default=48, ge=4, le=1_000)
+    database_worker_limit: int = Field(default=32, ge=1, le=64)
     inline_target_limit: int = Field(default=100, ge=1, le=10_000)
     poll_seconds: float = Field(default=2.0, ge=0.1, le=60.0)
     lease_seconds: int = Field(default=900, ge=60, le=86_400)
@@ -136,6 +143,84 @@ class ArtexConfig(BaseModel):
         if value != "ARTEX":
             raise ValueError("the current ARTEX API username is ARTEX")
         return value
+
+
+class MCPToolConfig(BaseModel):
+    """One exact, operator-allowlisted MCP tool invocation shape."""
+
+    target_argument: str = "target"
+    target_format: Literal["url", "origin", "hostname"] = "url"
+    fixed_arguments: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("target_argument")
+    @classmethod
+    def validate_target_argument(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", value):
+            raise ValueError("MCP target_argument must be a simple identifier")
+        return value
+
+    @model_validator(mode="after")
+    def validate_fixed_arguments(self) -> Self:
+        if self.target_argument in self.fixed_arguments:
+            raise ValueError("MCP fixed_arguments cannot override target_argument")
+        try:
+            import json
+
+            encoded = json.dumps(self.fixed_arguments)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("MCP fixed_arguments must be JSON serializable") from exc
+        if len(encoded.encode("utf-8")) > 16_384:
+            raise ValueError("MCP fixed_arguments must be at most 16384 bytes")
+        return self
+
+
+class MCPServerConfig(BaseModel):
+    """A local stdio MCP adapter. Remote services stay behind that adapter."""
+
+    enabled: bool = False
+    command: str
+    args: list[str] = Field(default_factory=list)
+    timeout_seconds: float = Field(default=900.0, ge=1.0, le=7_200.0)
+    max_response_bytes: int = Field(default=1_048_576, ge=4_096, le=4_194_304)
+    tools: dict[str, MCPToolConfig] = Field(default_factory=dict)
+
+    @field_validator("command")
+    @classmethod
+    def validate_command(cls, value: str) -> str:
+        if not value.startswith("/") or "\x00" in value or "\n" in value or "\r" in value:
+            raise ValueError("MCP command must be a single-line absolute path")
+        return value
+
+    @field_validator("args")
+    @classmethod
+    def validate_args(cls, values: list[str]) -> list[str]:
+        if len(values) > 32:
+            raise ValueError("MCP adapters accept at most 32 configured arguments")
+        for value in values:
+            if len(value) > 2048 or "\x00" in value or "\n" in value or "\r" in value:
+                raise ValueError("MCP adapter arguments must be bounded single-line values")
+        return values
+
+    @field_validator("tools")
+    @classmethod
+    def validate_tools(cls, values: dict[str, MCPToolConfig]) -> dict[str, MCPToolConfig]:
+        for name in values:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,127}", name):
+                raise ValueError(f"invalid MCP tool name: {name}")
+        return values
+
+
+class MCPConfig(BaseModel):
+    enabled: bool = False
+    servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
+
+    @field_validator("servers")
+    @classmethod
+    def validate_servers(cls, values: dict[str, MCPServerConfig]) -> dict[str, MCPServerConfig]:
+        for name in values:
+            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
+                raise ValueError(f"invalid MCP server name: {name}")
+        return values
 
 
 class ActiveValidationConfig(BaseModel):
@@ -336,6 +421,7 @@ class AppConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     metabase: MetabaseConfig = Field(default_factory=MetabaseConfig)
     artex: ArtexConfig = Field(default_factory=ArtexConfig)
+    mcp: MCPConfig = Field(default_factory=MCPConfig)
     validation: ActiveValidationConfig = Field(default_factory=ActiveValidationConfig)
     profile: ScanProfile = ScanProfile.STANDARD
     log_level: str = "INFO"
@@ -383,6 +469,14 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         env_overlay["log_level"] = log_level
     if metabase_url := os.getenv("WRAITH_METABASE_URL"):
         env_overlay.setdefault("metabase", {})["url"] = metabase_url
+    if worker_count := os.getenv("WRAITH_WORKER_COUNT"):
+        env_overlay.setdefault("queue", {})["worker_count"] = worker_count
+    if worker_plugin_concurrency := os.getenv("WRAITH_WORKER_PLUGIN_CONCURRENCY"):
+        env_overlay.setdefault("queue", {})[
+            "worker_plugin_concurrency"
+        ] = worker_plugin_concurrency
+    if mcp_enabled := os.getenv("WRAITH_MCP_ENABLED"):
+        env_overlay.setdefault("mcp", {})["enabled"] = mcp_enabled
     artex_environment = {
         "WRAITH_ARTEX_ENABLED": "enabled",
         "WRAITH_ARTEX_URL": "url",

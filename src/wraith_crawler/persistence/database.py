@@ -17,6 +17,7 @@ class Database:
         echo: bool = False,
         pool_size: int | None = None,
         pool_timeout: int | None = None,
+        max_overflow: int | None = None,
     ) -> None:
         kwargs: dict[str, object] = {"pool_pre_ping": True, "echo": echo}
         if url.startswith("sqlite"):
@@ -26,6 +27,8 @@ class Database:
                 kwargs["pool_size"] = pool_size
             if pool_timeout is not None:
                 kwargs["pool_timeout"] = pool_timeout
+            if max_overflow is not None:
+                kwargs["max_overflow"] = max_overflow
         self.engine: Engine = create_engine(url, **kwargs)
         if url.startswith("sqlite"):
             event.listen(self.engine, "connect", self._enable_sqlite_foreign_keys)

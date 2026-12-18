@@ -20,6 +20,7 @@ It is designed for repeatable assessment workflows where scope, evidence, scanne
 - PDF and Excel reports, REST API, and nine provisioned Metabase dashboards.
 - Optional local LLM enrichment that cannot replace deterministic evidence or alter authoritative security facts.
 - Optional, explicit handoff of a completed assessment to a separately deployed ARTEX task, with exact-host scope, target gates, and no stored ARTEX credential.
+- Resource-aware systemd worker scaling and an opt-in, allowlisted stdio MCP bridge for selected assessments.
 
 ## Supported production systems
 
@@ -82,10 +83,19 @@ sudo wraith-crawler campaign list
 sudo wraith-crawler campaign status CAMPAIGN_ID
 sudo wraith-crawler campaign jobs CAMPAIGN_ID --limit 100
 
+# Size and apply a larger worker pool for a 7,000-host bare-target inventory.
+sudo wraith-crawler-workers plan --targets 7000 --schemeless --requested 8
+sudo wraith-crawler-workers set 8
+
 # After reviewing one completed assessment, explicitly promote it to ARTEX.
 sudo wraith-crawler artex check
 sudo wraith-crawler artex promote ASSESSMENT_ID
 sudo wraith-crawler artex status ASSESSMENT_ID
+
+# Check an enabled MCP adapter and explicitly invoke one allowlisted tool.
+sudo wraith-crawler mcp check --server hexstrike
+sudo wraith-crawler mcp run ASSESSMENT_ID hexstrike nuclei_scan \
+  --confirm-authorized
 
 # Select or exclude individual plugins.
 sudo wraith-crawler --url https://authorized.example \
@@ -107,9 +117,11 @@ sudo wraith-crawler report ASSESSMENT_ID --format both --output output
 
 Target files accept one target per line. Explicit `http://` or `https://` URLs scan only that scheme; bare `host[:port][/path]` entries expand to HTTPS and HTTP targets, in that order. Blank lines and comments are ignored, and targets are canonicalized and deduplicated. Use an absolute file path readable by the service account.
 
-Use `--enqueue` for large inventories. Targets are streamed into PostgreSQL in bounded chunks and processed by independent systemd workers, so the CLI and API do not hold the campaign in memory. The default installation starts two workers; add workers only after sizing host memory, PostgreSQL connections, and authorized target traffic. See the [CLI reference](docs/cli.md).
+Use `--enqueue` for large inventories. Targets are streamed into PostgreSQL in bounded chunks and processed by independent systemd workers, so the CLI and API do not hold the campaign in memory. New installations start four workers. `wraith-crawler-workers plan` measures the host and `set` reconciles the instance count; existing installations keep their configured count until the operator changes it. See [large-campaign scaling](docs/scaling.md).
 
 ARTEX is not the large-inventory scheduler and is not bundled into Wraith. Wraith workers perform bounded reconnaissance and assessment at scale; an operator may then promote selected completed or partial assessments to a separately installed ARTEX instance. Every promoted task is exact-host scoped, created with ARTEX's target gate enabled, and excludes destructive or denial-of-service objectives. See [ARTEX handoff](docs/artex.md).
+
+MCP is also a selected-assessment integration, not a second bulk queue. Wraith speaks bounded stdio MCP to a locally configured adapter, derives the target from an existing assessment, denies every tool not explicitly allowlisted, requires an authorization confirmation per invocation, and records the result as invocation evidence. See [MCP offensive-tool bridge](docs/mcp.md).
 
 Read the complete [CLI reference](docs/cli.md), [plugin contracts](docs/plugins.md), [automatic SSRF/IDOR validation guide](docs/active-validation.md), and [security model](docs/security-model.md) before operating the scanner.
 
@@ -122,6 +134,7 @@ Default production endpoints bind only to loopback:
 | Wraith Crawler API | `http://127.0.0.1:8080` | Authenticated application and assessment API |
 | Metabase | `http://127.0.0.1:3000` | Provisioned reporting dashboards |
 | ARTEX (optional, separate install) | `http://127.0.0.1:8787` | Human-gated validation of selected Wraith assessments |
+| HexStrike server (optional, separate install) | `http://127.0.0.1:8888` | Backend reached through its local MCP adapter |
 
 Place a maintained reverse proxy with TLS and appropriate access controls in front of either endpoint before remote exposure.
 
@@ -148,6 +161,8 @@ Before submitting changes, read [CONTRIBUTING.md](CONTRIBUTING.md) and the [deve
 - [Automatic SSRF and IDOR validation](docs/active-validation.md)
 - [Active-safe validation profile](docs/active-safe.md)
 - [Architecture](docs/architecture.md)
+- [Large-campaign scaling](docs/scaling.md)
+- [MCP offensive-tool bridge](docs/mcp.md)
 - [Attack paths](docs/attack-paths.md)
 - [Backup and restore](docs/backup-restore.md)
 - [Database model](docs/database.md)

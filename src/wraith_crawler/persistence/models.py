@@ -200,6 +200,37 @@ class ArtexTask(Base, TimestampMixin):
     __table_args__ = (Index("ix_artex_task_status_updated", "status", "updated_at"),)
 
 
+class MCPInvocation(Base):
+    __tablename__ = "mcp_invocations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    assessment_id: Mapped[str] = mapped_column(
+        ForeignKey("assessments.id", ondelete="CASCADE"), index=True
+    )
+    server_name: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    tool_name: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    target_url: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    arguments_json: Mapped[dict[str, Any]] = mapped_column(
+        JSON_VALUE, default=dict, nullable=False
+    )
+    result_json: Mapped[dict[str, Any]] = mapped_column(
+        JSON_VALUE, default=dict, nullable=False
+    )
+    error: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, nullable=False, index=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now, nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_mcp_invocation_assessment_started", "assessment_id", "started_at"),
+    )
+
+
 class Asset(Base, TimestampMixin):
     __tablename__ = "assets"
 

@@ -315,6 +315,11 @@ install_cli_launcher() {
   fi
 }
 
+install_worker_scaler() {
+  install -o root -g root -m 0755 \
+    "$SOURCE_DIR/deploy/wraith-crawler-workers" /usr/local/sbin/wraith-crawler-workers
+}
+
 verify_cli_launcher() {
   local launcher="/usr/local/bin/wraith-crawler"
   local command_link="/usr/bin/wraith-crawler"
@@ -340,6 +345,7 @@ install_application() {
   # Publish the command before Python installation so interrupted installs
   # never leave the operator with an unexplained "command not found".
   install_cli_launcher
+  install_worker_scaler
   select_system_python
   install_python_package
   # Keep the managed root launcher authoritative over private pip entry points.
@@ -358,7 +364,7 @@ write_runtime_secret() {
   local database_url preserved_validation=""
   if [[ -f "$CONFIG_DIR/runtime.env" ]]; then
     preserved_validation="$(
-      grep -E '^WRAITH_(SSRF|IDOR|TRAVERSAL|XXE|JWT|ARTEX)_[A-Z0-9_]+=' "$CONFIG_DIR/runtime.env" || true
+      grep -E '^WRAITH_(SSRF|IDOR|TRAVERSAL|XXE|JWT|ARTEX|MCP|WORKER)_[A-Z0-9_]+=' "$CONFIG_DIR/runtime.env" || true
     )"
   fi
   database_url="$(DB_HOST="$DB_HOST" DB_PORT="$DB_PORT" DB_NAME="$DB_NAME" DB_USER="$DB_USER" DB_PASSWORD="$DB_PASSWORD" \
@@ -382,7 +388,10 @@ PY
       printf '%s\n' "$preserved_validation"
     fi
   } > "$CONFIG_DIR/runtime.env"
-  install -o root -g "$APP_USER" -m 0640 "$SOURCE_DIR/config.example.yaml" "$CONFIG_DIR/config.yaml"
+  if [[ ! -f "$CONFIG_DIR/config.yaml" ]]; then
+    install -o root -g "$APP_USER" -m 0640 \
+      "$SOURCE_DIR/config.example.yaml" "$CONFIG_DIR/config.yaml"
+  fi
   chown root:"$APP_USER" "$CONFIG_DIR/runtime.env"
   chmod 0640 "$CONFIG_DIR/runtime.env"
 }
@@ -543,6 +552,12 @@ repair_existing() {
 install_services() {
   local worker_count worker
   local -a worker_units=()
+  install_worker_scaler
+  if [[ -f "$CONFIG_DIR/runtime.env" ]]; then
+    set -a
+    . "$CONFIG_DIR/runtime.env"
+    set +a
+  fi
   install -m 0644 "$SOURCE_DIR/deploy/wraith-crawler-api.service" /etc/systemd/system/wraith-crawler-api.service
   install -m 0644 "$SOURCE_DIR/deploy/wraith-crawler-worker@.service" /etc/systemd/system/wraith-crawler-worker@.service
   systemctl daemon-reload
@@ -555,6 +570,12 @@ install_services() {
     worker_units+=("wraith-crawler-worker@$worker")
   done
   systemctl enable --now "${worker_units[@]}"
+  for ((worker = worker_count + 1; worker <= 64; worker++)); do
+    if systemctl is-enabled --quiet "wraith-crawler-worker@$worker.service" 2>/dev/null \
+      || systemctl is-active --quiet "wraith-crawler-worker@$worker.service" 2>/dev/null; then
+      systemctl disable --now "wraith-crawler-worker@$worker.service"
+    fi
+  done
 }
 
 main() {
@@ -585,7 +606,7 @@ main() {
   run_as_application "$PYTHON_BIN" -S -m wraith_crawler.cli --config "$CONFIG_DIR/config.yaml" doctor
   unset DB_PASSWORD
   printf '\nWraith Crawler installed.\nAPI: http://127.0.0.1:8080\nMetabase: http://127.0.0.1:3000\n'
-  printf 'Commands: systemctl status wraith-crawler-api wraith-crawler-worker@1 wraith-crawler-worker@2 | sudo wraith-crawler doctor | %s/backup.sh\n' "$INSTALL_DIR"
+  printf 'Commands: sudo wraith-crawler-workers status | sudo wraith-crawler doctor | %s/backup.sh\n' "$INSTALL_DIR"
   printf 'Metabase credentials are stored root-readable in %s/metabase.env. Reverse-proxy TLS before remote exposure.\n' "$CONFIG_DIR"
 }
 
