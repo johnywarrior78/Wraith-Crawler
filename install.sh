@@ -316,19 +316,41 @@ install_cli_launcher() {
 }
 
 install_worker_scaler() {
+  local destination="/usr/local/sbin/wraith-crawler-workers" command_link
   install -o root -g root -m 0755 \
-    "$SOURCE_DIR/deploy/wraith-crawler-workers" /usr/local/sbin/wraith-crawler-workers
+    "$SOURCE_DIR/deploy/wraith-crawler-workers" "$destination"
+  for command_link in /usr/local/bin/wraith-crawler-workers /usr/bin/wraith-crawler-workers; do
+    if [[ -L "$command_link" ]]; then
+      [[ "$(readlink "$command_link")" == "$destination" ]] \
+        || fail "$command_link points somewhere other than the managed worker scaler."
+    elif [[ -e "$command_link" ]]; then
+      grep -q '^# Wraith Crawler root-only campaign worker scaler$' "$command_link" \
+        || fail "$command_link already exists and is not managed by Wraith Crawler."
+      unlink "$command_link"
+      ln -s "$destination" "$command_link"
+    else
+      ln -s "$destination" "$command_link"
+    fi
+  done
 }
 
 verify_cli_launcher() {
   local launcher="/usr/local/bin/wraith-crawler"
   local command_link="/usr/bin/wraith-crawler"
+  local worker_scaler="/usr/local/sbin/wraith-crawler-workers"
   [[ -x "$launcher" ]] || fail "Managed CLI launcher is missing: $launcher"
   grep -q '^# Wraith Crawler managed launcher$' "$launcher" \
     || fail "$launcher was replaced by an unmanaged Python console script."
   [[ -L "$command_link" && "$(readlink "$command_link")" == "$launcher" ]] \
     || fail "PATH-visible CLI command link is missing: $command_link"
   [[ -r "$CONFIG_DIR/runtime.env" ]] || fail "Runtime configuration is missing: $CONFIG_DIR/runtime.env"
+  [[ -x "$worker_scaler" ]] || fail "Managed worker scaler is missing: $worker_scaler"
+  [[ -L /usr/local/bin/wraith-crawler-workers \
+    && "$(readlink /usr/local/bin/wraith-crawler-workers)" == "$worker_scaler" ]] \
+    || fail "PATH-visible worker scaler link is missing: /usr/local/bin/wraith-crawler-workers"
+  [[ -L /usr/bin/wraith-crawler-workers \
+    && "$(readlink /usr/bin/wraith-crawler-workers)" == "$worker_scaler" ]] \
+    || fail "PATH-visible worker scaler link is missing: /usr/bin/wraith-crawler-workers"
   "$command_link" coverage >/dev/null \
     || fail "Managed CLI launcher could not load the installed runtime configuration."
 }

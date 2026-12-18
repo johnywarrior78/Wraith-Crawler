@@ -254,6 +254,9 @@ def test_installer_publishes_resource_aware_worker_scaler() -> None:
     installer = (root / "install.sh").read_text()
     scaler = (root / "deploy" / "wraith-crawler-workers").read_text()
     assert "install_worker_scaler" in installer
+    assert "/usr/local/bin/wraith-crawler-workers" in installer
+    assert "/usr/bin/wraith-crawler-workers" in installer
+    assert "PATH-visible worker scaler link is missing" in installer
     assert "workers plan --requested" in scaler
     assert "WRAITH_WORKER_COUNT" in scaler
     assert "systemctl enable --now" in scaler
