@@ -141,6 +141,7 @@ class ScanCampaign(Base, TimestampMixin):
     running_jobs: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     completed_jobs: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     failed_jobs: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cancelled_jobs: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

@@ -30,4 +30,12 @@ sudo journalctl -u 'wraith-crawler-worker@*' --since today
 sudo wraith-crawler campaign status CAMPAIGN_ID
 ```
 
+Stop a specific campaign without stopping the shared workers:
+
+```bash
+sudo wraith-crawler campaign stop CAMPAIGN_ID
+```
+
+Unclaimed jobs are cancelled immediately. A target already running is allowed to finish; the campaign remains `cancelled` and workers continue serving other campaigns.
+
 If the whole inventory truly requires deep scanning, run a small representative canary campaign first and observe peak RSS, CPU, PostgreSQL connections, disk growth, and target-side throttling. For most inventories, a `discovery_only` first pass followed by deep campaigns for reachable, relevant origins is faster and produces less target noise without weakening the queue's durability.

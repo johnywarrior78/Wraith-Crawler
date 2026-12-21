@@ -96,6 +96,10 @@ def parser() -> argparse.ArgumentParser:
     campaign_jobs.add_argument("--offset", type=int, default=0)
     campaign_retry = campaign_sub.add_parser("retry")
     campaign_retry.add_argument("campaign_id")
+    campaign_stop = campaign_sub.add_parser(
+        "stop", help="Stop new work and cancel unclaimed jobs"
+    )
+    campaign_stop.add_argument("campaign_id")
     workers = sub.add_parser("workers", help="Plan safe campaign-worker capacity")
     workers_sub = workers.add_subparsers(dest="workers_command", required=True)
     workers_plan = workers_sub.add_parser("plan", help="Calculate a conservative host limit")
@@ -399,10 +403,22 @@ def _campaign_command(args: argparse.Namespace, database: Database) -> int:
     if args.campaign_command == "retry":
         try:
             count = queue.retry_failed(args.campaign_id)
-        except LookupError as exc:
+        except (LookupError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
         print(f"Requeued {count} failed job(s) in campaign {args.campaign_id}")
+        return 0
+    if args.campaign_command == "stop":
+        try:
+            result = queue.stop(args.campaign_id)
+        except (LookupError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(
+            f"Stopped campaign {args.campaign_id}: "
+            f"{result['cancelled_jobs']} unclaimed job(s) cancelled; "
+            f"{result['running_jobs']} running job(s) will finish"
+        )
         return 0
     return 2
 

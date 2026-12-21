@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import chain
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from .config import AppConfig
 from .domain import TargetInput, redact_text, redact_url
@@ -141,6 +141,7 @@ class CampaignQueue:
             )
             for job in jobs:
                 affected.add(job.campaign_id)
+                campaign = session.get(ScanCampaign, job.campaign_id)
                 if job.assessment_id:
                     assessment = session.get(Assessment, job.assessment_id)
                     if assessment and assessment.status == AssessmentStatus.RUNNING.value:
@@ -151,7 +152,10 @@ class CampaignQueue:
                 job.lease_owner = None
                 job.lease_expires_at = None
                 job.heartbeat_at = None
-                if job.attempts >= job.max_attempts:
+                if campaign and campaign.status == "cancelled":
+                    job.status = "cancelled"
+                    job.completed_at = current
+                elif job.attempts >= job.max_attempts:
                     job.status = "failed"
                     job.completed_at = current
                 else:
@@ -177,7 +181,7 @@ class CampaignQueue:
                 )
                 .order_by(ScanJob.priority.desc(), ScanJob.created_at, ScanJob.id)
                 .limit(1)
-                .with_for_update(of=ScanJob, skip_locked=True)
+                .with_for_update(of=(ScanJob, ScanCampaign), skip_locked=True)
             ).first()
             if row is None:
                 return None
@@ -262,7 +266,11 @@ class CampaignQueue:
                 return False
             job.last_error = redact_text(error)[:4000]
             self._clear_lease(job)
-            if job.attempts < job.max_attempts:
+            campaign = session.get(ScanCampaign, job.campaign_id)
+            if campaign and campaign.status == "cancelled":
+                job.status = "cancelled"
+                job.completed_at = current
+            elif job.attempts < job.max_attempts:
                 job.status = "queued"
                 job.available_at = current + timedelta(seconds=min(300, 2**job.attempts))
                 job.assessment_id = None
@@ -279,6 +287,8 @@ class CampaignQueue:
             campaign = session.get(ScanCampaign, campaign_id)
             if not campaign:
                 raise LookupError(f"campaign not found: {campaign_id}")
+            if campaign.status == "cancelled":
+                raise ValueError("a stopped campaign cannot retry failed jobs")
             jobs = list(
                 session.scalars(
                     select(ScanJob)
@@ -299,6 +309,55 @@ class CampaignQueue:
             session.flush()
             self._refresh_campaign(session, campaign_id, current)
             return len(jobs)
+
+    def stop(self, campaign_id: str) -> dict[str, Any]:
+        """Stop new work and cancel every target that has not been claimed."""
+
+        current = utcnow()
+        with self.database.session() as session:
+            campaign = session.scalar(
+                select(ScanCampaign)
+                .where(ScanCampaign.id == campaign_id)
+                .with_for_update()
+            )
+            if not campaign:
+                raise LookupError(f"campaign not found: {campaign_id}")
+            if campaign.status in {"completed", "partial", "failed"}:
+                raise ValueError(
+                    f"campaign {campaign_id} is already terminal ({campaign.status})"
+                )
+            campaign.status = "cancelled"
+            campaign.completed_at = campaign.completed_at or current
+
+        # Commit the campaign state first. Claims require a queued/running
+        # campaign, so no worker beginning after this point can take new work.
+        with self.database.session() as session:
+            session.execute(
+                update(ScanJob)
+                .where(
+                    ScanJob.campaign_id == campaign_id,
+                    ScanJob.status == "queued",
+                )
+                .values(
+                    status="cancelled",
+                    completed_at=current,
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    heartbeat_at=None,
+                )
+            )
+            session.flush()
+            self._refresh_campaign(session, campaign_id, current)
+            campaign = session.get(ScanCampaign, campaign_id)
+            assert campaign is not None
+            return {
+                "campaign_id": campaign_id,
+                "status": campaign.status,
+                "cancelled_jobs": campaign.cancelled_jobs,
+                "running_jobs": campaign.running_jobs,
+                "completed_jobs": campaign.completed_jobs,
+                "failed_jobs": campaign.failed_jobs,
+            }
 
     def campaign(self, campaign_id: str) -> dict[str, Any] | None:
         with self.database.session() as session:
@@ -359,6 +418,7 @@ class CampaignQueue:
         campaign.running_jobs = counts.get("running", 0)
         campaign.completed_jobs = counts.get("completed", 0)
         campaign.failed_jobs = counts.get("failed", 0)
+        campaign.cancelled_jobs = counts.get("cancelled", 0)
         if campaign.status == "cancelled":
             return
         if campaign.running_jobs:
@@ -388,6 +448,7 @@ class CampaignQueue:
             "running_jobs": row.running_jobs,
             "completed_jobs": row.completed_jobs,
             "failed_jobs": row.failed_jobs,
+            "cancelled_jobs": row.cancelled_jobs,
             "created_at": row.created_at.isoformat(),
             "started_at": row.started_at.isoformat() if row.started_at else None,
             "completed_at": row.completed_at.isoformat() if row.completed_at else None,

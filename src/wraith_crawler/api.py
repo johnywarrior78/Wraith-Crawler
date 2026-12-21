@@ -345,6 +345,8 @@ def create_app(config: AppConfig | None = None, database: Database | None = None
             requeued = campaign_queue.retry_failed(campaign_id)
         except LookupError as exc:
             raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
         return {"campaign_id": campaign_id, "requeued_jobs": requeued}
 
     @app.get("/api/v1/assessments")

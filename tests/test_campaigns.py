@@ -4,10 +4,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
+import pytest
 
 from wraith_crawler.api import create_app
 from wraith_crawler.campaigns import CampaignQueue, CampaignWorker
-from wraith_crawler.cli import iter_targets
+from wraith_crawler.cli import iter_targets, parser
 from wraith_crawler.domain import TargetInput
 from wraith_crawler.enums import ScanProfile
 from wraith_crawler.persistence.models import Application, Assessment, ScanJob
@@ -100,6 +101,88 @@ def test_expired_job_is_requeued_and_exhausted_job_can_be_retried(database) -> N
     assert campaign is not None
     assert campaign["status"] == "running"
     assert campaign["queued_jobs"] == 1
+
+
+def test_campaign_stop_cancels_unclaimed_jobs_and_allows_owned_job_to_finish(
+    database,
+) -> None:
+    queue = CampaignQueue(database)
+    campaign_id = queue.create_campaign(
+        [
+            TargetInput(url="https://one.stop.example"),
+            TargetInput(url="https://two.stop.example"),
+            TargetInput(url="https://three.stop.example"),
+        ],
+        profile=ScanProfile.DEEP,
+    )
+    claimed = queue.claim("worker-one", 300)
+    assert claimed is not None
+
+    stopped = queue.stop(campaign_id)
+    assert stopped == {
+        "campaign_id": campaign_id,
+        "status": "cancelled",
+        "cancelled_jobs": 2,
+        "running_jobs": 1,
+        "completed_jobs": 0,
+        "failed_jobs": 0,
+    }
+    assert queue.claim("worker-two", 300) is None
+    assert [job["status"] for job in queue.jobs(campaign_id)].count("cancelled") == 2
+
+    with database.session() as session:
+        application = Application(
+            name="Stopped campaign fixture",
+            seed_url="https://one.stop.example/",
+            normalized_origin="https://one.stop.example",
+            scope={},
+        )
+        session.add(application)
+        session.flush()
+        assessment = Assessment(
+            application_id=application.id,
+            status="completed",
+            profile="deep",
+            configuration_snapshot={},
+            tool_versions={},
+        )
+        session.add(assessment)
+        session.flush()
+        assessment_id = assessment.id
+    assert queue.complete(claimed.id, "worker-one", assessment_id) is True
+
+    campaign = queue.campaign(campaign_id)
+    assert campaign is not None
+    assert campaign["status"] == "cancelled"
+    assert campaign["cancelled_jobs"] == 2
+    assert campaign["completed_jobs"] == 1
+    assert queue.stop(campaign_id)["cancelled_jobs"] == 2
+    with pytest.raises(ValueError, match="cannot retry"):
+        queue.retry_failed(campaign_id)
+
+
+def test_running_job_failure_after_stop_is_cancelled_instead_of_requeued(database) -> None:
+    queue = CampaignQueue(database)
+    campaign_id = queue.create_campaign(
+        [TargetInput(url="https://failure.stop.example")],
+        profile=ScanProfile.QUICK,
+    )
+    claimed = queue.claim("worker-one", 300)
+    assert claimed is not None
+    queue.stop(campaign_id)
+
+    assert queue.fail(claimed.id, "worker-one", "operator stopped campaign") is True
+    campaign = queue.campaign(campaign_id)
+    assert campaign is not None
+    assert campaign["status"] == "cancelled"
+    assert campaign["queued_jobs"] == 0
+    assert campaign["cancelled_jobs"] == 1
+
+
+def test_campaign_stop_cli_contract() -> None:
+    args = parser().parse_args(["campaign", "stop", "campaign-id"])
+    assert args.campaign_command == "stop"
+    assert args.campaign_id == "campaign-id"
 
 
 async def test_worker_processes_one_claimed_job(database, config, monkeypatch) -> None:

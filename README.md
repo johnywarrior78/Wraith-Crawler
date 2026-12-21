@@ -82,6 +82,7 @@ sudo wraith-crawler --file /absolute/path/to/targets.txt \
 sudo wraith-crawler campaign list
 sudo wraith-crawler campaign status CAMPAIGN_ID
 sudo wraith-crawler campaign jobs CAMPAIGN_ID --limit 100
+sudo wraith-crawler campaign stop CAMPAIGN_ID
 
 # Size and apply a larger worker pool for a 7,000-host bare-target inventory.
 sudo wraith-crawler-workers plan --targets 7000 --schemeless --requested 8

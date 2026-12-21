@@ -19,6 +19,7 @@ sudo wraith-crawler campaign list
 sudo wraith-crawler campaign status CAMPAIGN_ID
 sudo wraith-crawler campaign jobs CAMPAIGN_ID --limit 100
 sudo wraith-crawler campaign retry CAMPAIGN_ID
+sudo wraith-crawler campaign stop CAMPAIGN_ID
 sudo wraith-crawler workers plan --targets 7000 --schemeless --requested 8
 sudo wraith-crawler artex check
 sudo wraith-crawler artex promote ASSESSMENT_ID
@@ -49,6 +50,14 @@ sudo wraith-crawler campaign jobs CAMPAIGN_ID --limit 100 --offset 0
 ```
 
 Failed jobs retry automatically with bounded backoff. After correcting a persistent failure, requeue only exhausted jobs with `campaign retry`. Worker death does not lose the campaign: an expired lease marks the interrupted assessment failed and makes the target available to another worker, up to the configured attempt limit.
+
+Stop one campaign without affecting any other campaign or disabling the worker pool:
+
+```bash
+sudo wraith-crawler campaign stop CAMPAIGN_ID
+```
+
+The command immediately changes the campaign to `cancelled`, prevents new claims, and changes all unclaimed jobs to `cancelled`. Jobs already owned by workers are allowed to finish so their scanners and persisted evidence are not cut off mid-write. If an owned job fails or its lease expires after the stop, it becomes cancelled rather than being requeued. Repeating the command is safe; stopped campaigns cannot use `campaign retry`.
 
 The production installer starts four workers by default. Inspect them with:
 
